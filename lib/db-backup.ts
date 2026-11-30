@@ -1,6 +1,9 @@
 // S13 (ShareME review, Phase 3 Task 14): a safer Import DB. Before an uploaded dump runs, the whole file is read once
-// and refused if a statement names another database; then the current database is backed up; then the dump is
-// streamed into mysql with the database statements removed, so nothing in the file can leave this app's database.
+// and refused if a statement head names another database; then the current database is backed up; then the dump is
+// streamed into mysql in binary mode with the database statements removed. That stops a dump from choosing another
+// database the usual ways (CREATE DATABASE/USE lines, qualified statement heads, the client's own \u, connect,
+// source and quit). It is not a sandbox: SQL can still reach other databases in forms these line rules do not see,
+// or change MySQL accounts. Only a MySQL login limited to the EventScorer database confines an import (register S13).
 // The line rules are the same as ShareME's scripts/test-db-reset.js (copied: this public repo must not import
 // ShareME files). mysql and mysqldump run with no shell, the password in MYSQL_PWD.
 import { spawn } from 'node:child_process'
@@ -93,11 +96,21 @@ export async function backupDatabase(connection: DbConnection & { dir: string; n
 	return name
 }
 
+/**
+ * The mysql arguments for an import into `database`. --binary-mode turns off the client's own commands (\u and
+ * connect, which switch databases; source; quit, which ends part-way with success; system) for piped input: MySQL 9's
+ * client has them off by default, the office server's 8.0 client does not. --commands=OFF is not used: an 8.0 client
+ * does not know it and would refuse to start. The password goes in MYSQL_PWD, never here.
+ */
+export function mysqlImportArgs(connection: DbConnection): string[] {
+	return ['-h', connection.host, '-P', String(connection.port), '-u', connection.user, '--binary-mode', '--default-character-set=utf8mb4', `--database=${connection.database}`]
+}
+
 /** Streams `filePath` into `database` through mysql, line by line, without the lines filterDumpLine removes. */
 export async function importDump(connection: DbConnection & { filePath: string }): Promise<void> {
 	await run(
 		'mysql',
-		['-h', connection.host, '-P', String(connection.port), '-u', connection.user, '--default-character-set=utf8mb4', `--database=${connection.database}`],
+		mysqlImportArgs(connection),
 		connection.password,
 		async (child) => {
 			const input = child.stdin

@@ -104,7 +104,8 @@ export async function POST(request: Request) {
 			}
 		}
 
-		// S13: the dump runs inside this database only (database statements removed); mysql's output goes to the
+		// S13: the dump runs with this database selected, database statements removed and the client's own commands off
+		// (lib/db-backup.ts says what this does not stop); mysql's output goes to the
 		// server log, never into the answer.
 		try {
 			await importDump({ ...config, filePath: tempFilePath })
