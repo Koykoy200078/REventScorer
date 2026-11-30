@@ -169,9 +169,13 @@ export function upsertQueuedScoreUpload(upload: QueuedScoreUpload): void {
 	writeQueuedScoreUploads(queue)
 }
 
-export function removeQueuedScoreUpload(uploadId: string): void {
+/**
+ * Removes a queued save. With `expectedQueuedAt` (the sync passes the queue time of the save it uploaded), only while
+ * the item still holds that save: one queued again meanwhile is newer and stays (D29).
+ */
+export function removeQueuedScoreUpload(uploadId: string, expectedQueuedAt?: string): void {
 	const queue = readQueuedScoreUploads()
-	const nextQueue = queue.filter((entry) => entry.id !== uploadId)
+	const nextQueue = queue.filter((entry) => entry.id !== uploadId || (expectedQueuedAt !== undefined && entry.queuedAt !== expectedQueuedAt))
 
 	if (nextQueue.length === queue.length) {
 		return

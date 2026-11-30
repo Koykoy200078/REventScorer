@@ -538,7 +538,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 				for (const pendingUpload of pendingUploads) {
 					try {
 						const responseBody = await submitPayload(pendingUpload.payload)
-						removeQueuedScoreUpload(pendingUpload.id)
+						removeQueuedScoreUpload(pendingUpload.id, pendingUpload.queuedAt)
 						removedCount += 1
 						confirmSavedScores(pendingUpload.contestantId, pendingUpload.payload, false, pendingUpload.queuedAt)
 						syncedContestantIds.push(pendingUpload.contestantId)
@@ -557,7 +557,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 						}
 
 						if (syncError instanceof SubmitScoresError && typeof syncError.status === 'number' && syncError.status >= 400 && syncError.status < 500) {
-							removeQueuedScoreUpload(pendingUpload.id)
+							removeQueuedScoreUpload(pendingUpload.id, pendingUpload.queuedAt)
 							removedCount += 1
 
 							if (!permanentErrorMessage) {
