@@ -58,7 +58,7 @@ export function JudgeNotices({
 									<span className='font-semibold'>{item.contestantName}</span>: {item.message}
 								</span>
 								{onDismissNotSaved ? (
-									<Button variant='unified-secondary' size='xs' onClick={() => onDismissNotSaved(item.id)}>
+									<Button variant='unified-secondary' size='xs' className='shrink-0 whitespace-nowrap' onClick={() => onDismissNotSaved(item.id)}>
 										Dismiss
 									</Button>
 								) : null}

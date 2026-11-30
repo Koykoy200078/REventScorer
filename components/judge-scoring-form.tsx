@@ -546,6 +546,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 			const syncedContestantIds: string[] = []
 			let syncedCount = 0
 			let removedCount = 0
+			let refusedCount = 0
 			let latestSubmittedAtValue: string | undefined
 			let keptMessage: string | null = null
 
@@ -573,6 +574,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 							}
 							removeQueuedScoreUpload(pendingUpload.id, pendingUpload.queuedAt)
 							removedCount += 1
+							refusedCount += 1
 							continue
 						}
 
@@ -603,6 +605,8 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 				setLastSubmittedAt(latestSubmittedAtValue)
 			}
 
+			// A "Saved locally ... will auto-upload" line no longer stands once a queued save was refused (it is under Not saved).
+			if (refusedCount > 0) setSuccessMessage(null)
 			if (keptMessage) {
 				setError(keptMessage)
 			} else if (showSuccessMessage && syncedCount > 0) {
