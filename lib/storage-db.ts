@@ -3010,6 +3010,29 @@ export async function getJudgeSessionByToken(token: string): Promise<JudgeSessio
 }
 
 /**
+ * A judge save the route refuses with its own status (D6, Stage 3): 400 for input it cannot take, 404 for a judge link,
+ * event or contestant that is not there, 409 for an entry the judge is not assigned to. Any other error is the
+ * server's own (a database error, say), answered 503 so the page keeps the save and tries it again.
+ */
+export class JudgeSaveError extends Error {
+	readonly status: 400 | 404 | 409
+
+	constructor(message: string, status: 400 | 404 | 409) {
+		super(message)
+		this.name = 'JudgeSaveError'
+		this.status = status
+	}
+}
+
+/** A check of the sent scores or details that fails is the page's input: a 400, never a retry. */
+function asInputError<T>(run: () => T): T {
+	try {
+		return run()
+	} catch (error) {
+		throw new JudgeSaveError(error instanceof Error && error.message ? error.message : 'The scores could not be read.', 400)
+	}
+}
+/**
  * Saves one judge's scores for one contestant (D5/D9/D21, Stage 3). One transaction, retried on a deadlock or a lock
  * wait timeout: the event row is held FOR SHARE and this judge's submission row is locked before anything of it is
  * read, so two saves of one judge run one after the other and each sees the other's committed cells (READ COMMITTED).
@@ -3023,7 +3046,7 @@ export async function submitJudgeScoresByToken(
 ): Promise<{ event: EventScorer; judge: EventJudge; submittedAt: string }> {
 	const normalizedToken = compactWhitespace(token)
 	if (!normalizedToken) {
-		throw new Error('Judge link not found.')
+		throw new JudgeSaveError('Judge link not found.', 404)
 	}
 	const contestantId = input.contestantId
 
@@ -3043,7 +3066,7 @@ export async function submitJudgeScoresByToken(
 				[normalizedToken],
 			)
 			if (judgeRows.length === 0) {
-				throw new Error('Judge link not found.')
+				throw new JudgeSaveError('Judge link not found.', 404)
 			}
 			const judgeLookup = judgeRows[0]
 
@@ -3051,7 +3074,7 @@ export async function submitJudgeScoresByToken(
 			// locked before it is read: a second save of the same judge waits here, then reads this one's committed cells.
 			const eventLock = await selectRows<RowDataPacket>(connection, `SELECT id FROM ${TABLE_EVENTS} WHERE id = ? FOR SHARE`, [judgeLookup.event_id])
 			if (eventLock.length === 0) {
-				throw new Error('Event not found.')
+				throw new JudgeSaveError('Event not found.', 404)
 			}
 			const submittedAt = new Date().toISOString()
 			const submissionId = await ensureSubmissionRow(connection, judgeLookup.event_id, judgeLookup.id, submittedAt)
@@ -3059,25 +3082,25 @@ export async function submitJudgeScoresByToken(
 
 			const event = await loadEventById(connection, judgeLookup.event_id)
 			if (!event) {
-				throw new Error('Event not found.')
+				throw new JudgeSaveError('Event not found.', 404)
 			}
 			const judge = event.judges.find((candidate) => candidate.id === judgeLookup.id)
 			if (!judge) {
-				throw new Error('Judge link not found.')
+				throw new JudgeSaveError('Judge link not found.', 404)
 			}
 			const contestant = event.contestants.find((candidate) => candidate.id === contestantId)
 			if (!contestant) {
-				throw new Error('Contestant not found for this event.')
+				throw new JudgeSaveError('Contestant not found for this event.', 404)
 			}
 			if (!isJudgeAssignedToContestant(event, judge.id, contestantId)) {
-				throw new Error('You are not assigned to score this presentation.')
+				throw new JudgeSaveError('You are not assigned to score this presentation.', 409)
 			}
 
 			const previousSubmission = event.submissions.find((submission) => submission.judgeId === judge.id)
 			// D39: cell by cell, so a cell the page did not send (a sub-criterion added after it loaded) keeps its stored value.
 			const incomingRow = input.scores && typeof input.scores === 'object' ? (input.scores as Record<string, unknown>) : {}
-			const row = normalizeContestantScores(event, contestant, { ...(previousSubmission?.scores[contestantId] ?? {}), ...incomingRow })
-			const details = input.contestantDetails === undefined ? undefined : (normalizeContestantDetails(event, { [contestantId]: input.contestantDetails })[contestantId] ?? {})
+			const row = asInputError(() => normalizeContestantScores(event, contestant, { ...(previousSubmission?.scores[contestantId] ?? {}), ...incomingRow }))
+			const details = input.contestantDetails === undefined ? undefined : (asInputError(() => normalizeContestantDetails(event, { [contestantId]: input.contestantDetails }))[contestantId] ?? {})
 			const savedContestantIds = buildSavedContestantIds(event, previousSubmission, contestantId)
 
 			// Only this contestant's rows are replaced.

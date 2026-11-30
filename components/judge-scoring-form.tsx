@@ -34,7 +34,7 @@ import { remarkHint } from '@/lib/judge/remark'
 import { batchFillRow, batchScope, countEntered, resetConfirmText, resetRow } from '@/lib/judge/presets'
 import type { BatchPercent } from '@/lib/judge/presets'
 import { normalizeScoreInput } from '@/lib/judge/score-input'
-import { AUTO_SYNC_INTERVAL_MS, isServerUnreachableScoreUploadError, listQueuedScoreUploadsForToken, queuedScoreUploadId, removeQueuedScoreUpload, shouldQueueScoreUpload, SubmitScoresError, upsertQueuedScoreUpload } from '@/lib/judge/score-queue'
+import { addNotSavedUpload, AUTO_SYNC_INTERVAL_MS, dismissNotSavedUpload, isServerUnreachableScoreUploadError, judgeUploadOutcome, listNotSavedUploadsForToken, listQueuedScoreUploadsForToken, type NotSavedUpload, queuedScoreUploadId, removeQueuedScoreUpload, SubmitScoresError, upsertQueuedScoreUpload } from '@/lib/judge/score-queue'
 import type { QueuedScoreUpload, SubmitScoresRequestBody, SubmitScoresResponseBody } from '@/lib/judge/score-queue'
 import { browserStepMismatch, firstStepMismatch, stepCheckOrder } from '@/lib/judge/step-check'
 import { advanceTarget, cellTotals, enteredCount, memberStatus, percentOf, rosterStatus, saveButtonLabel } from '@/lib/judge/status'
@@ -42,7 +42,6 @@ import type { MemberStatus, RosterStatus } from '@/lib/judge/status'
 import { directFormulaWeights, dockMode, formulaSentence, previewDetails, previewKind, previewScore, splitGroupBlocks } from '@/lib/judge/summary'
 import { autoResolveStrand, isTVLAcademicTrack } from '@/lib/judge/strand'
 import { formatRubricLegend, normalizeRubricLegend } from '@/lib/rubric-legend'
-import { shouldKeepQueued } from '@/lib/save-retry'
 import { contestantCells, resolveJudgeLayout, resolveView, revealTarget, selectedExaminee, visibleCells, withViewParam } from '@/lib/judge/layout'
 import type { JudgeView } from '@/lib/judge/layout'
 import type { DirectRatingConfig, EventContestant, EventCriterion, EventPresentationSlot, EventScoringType, JudgeContestantDetailsMap, JudgeProfile, RubricLegendItem, ScoreMatrix } from '@/lib/types'
@@ -118,6 +117,8 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 	const [successMessage, setSuccessMessage] = useState<string | null>(null)
 	const [lastSubmittedAt, setLastSubmittedAt] = useState<string | undefined>(submittedAt)
 	const [queuedUploads, setQueuedUploads] = useState<QueuedScoreUpload[]>([])
+	// D6 (Stage 3): the saves the server refused for good, shown until the judge dismisses them.
+	const [notSaved, setNotSaved] = useState<NotSavedUpload[]>([])
 	const [isAutoSyncing, setIsAutoSyncing] = useState(false)
 	// D30: unsaved scores are kept on this device as a draft per contestant (lib/judge/draft-state.ts
 	// and draft-store.ts). The baselines are the saved rows as last known from the server; a
@@ -397,7 +398,20 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 
 	const refreshQueuedUploads = useCallback(() => {
 		setQueuedUploads(listQueuedScoreUploadsForToken(token))
+		setNotSaved(listNotSavedUploadsForToken(token))
 	}, [token])
+
+	const dismissNotSaved = useCallback(
+		(id: string) => {
+			try {
+				dismissNotSavedUpload(id)
+			} catch {
+				/* the device refused the write: the item stays listed, and a later Dismiss tries again */
+			}
+			setNotSaved(listNotSavedUploadsForToken(token))
+		},
+		[token],
+	)
 
 	// What this device kept for the judge link, read after mount (never during render, so hydration
 	// sees the server's values): the queued saves, then, once, the drafts loadDraft still trusts
@@ -486,10 +500,12 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 
 	const submitPayload = useCallback(
 		async (payload: SubmitScoresRequestBody): Promise<SubmitScoresResponseBody> => {
+			// D6 (Stage 3): a save the server does not answer within 20 s is kept and tried again (B88).
 			const response = await fetch(`/api/eventscorer/judge/${token}`, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(payload),
+				signal: AbortSignal.timeout(20_000),
 			})
 
 			let responseBody: SubmitScoresResponseBody = {}
@@ -531,7 +547,6 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 			let syncedCount = 0
 			let removedCount = 0
 			let latestSubmittedAtValue: string | undefined
-			let permanentErrorMessage: string | null = null
 			let keptMessage: string | null = null
 
 			try {
@@ -548,23 +563,25 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 							latestSubmittedAtValue = responseBody.submittedAt
 						}
 					} catch (syncError) {
-						// Phase 3 Task 13: a refusal that can pass later (401, 403, 408, 429) keeps the save on
-						// this device and stops here, so the queue keeps its order. The judge is told who can
-						// help, never asked to unlock anything.
-						if (syncError instanceof SubmitScoresError && typeof syncError.status === 'number' && syncError.status < 500 && shouldKeepQueued(syncError.status, false)) {
-							keptMessage = `${syncError.message} ${KEPT_ON_DEVICE}`
-							break
-						}
-
-						if (syncError instanceof SubmitScoresError && typeof syncError.status === 'number' && syncError.status >= 400 && syncError.status < 500) {
+						// D6 (Stage 3): a save the server refuses for good (400, 404) moves to Not saved, shown until the judge
+						// dismisses it. If this device cannot keep it there, it stays queued.
+						if (judgeUploadOutcome(syncError) === 'refused') {
+							try {
+								addNotSavedUpload(pendingUpload, syncError instanceof Error ? syncError.message : 'The server refused this save.', new Date().toISOString())
+							} catch {
+								break
+							}
 							removeQueuedScoreUpload(pendingUpload.id, pendingUpload.queuedAt)
 							removedCount += 1
-
-							if (!permanentErrorMessage) {
-								permanentErrorMessage = `Auto-upload skipped ${pendingUpload.contestantName}: ${syncError.message}`
-							}
-
 							continue
+						}
+
+						// Kept. Phase 3 Task 13: a refusal below 500 tells the judge who can help, never to unlock anything. A 409
+						// (not assigned) concerns this entry only, so the saves behind it are still tried; any other kept answer (401,
+						// 403, 408, 429, a server error, the timeout, a network failure) stops here, and the queue keeps its order.
+						if (syncError instanceof SubmitScoresError && typeof syncError.status === 'number' && syncError.status < 500) {
+							keptMessage = `${syncError.message} ${KEPT_ON_DEVICE}`
+							if (syncError.status === 409) continue
 						}
 
 						break
@@ -591,8 +608,6 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 			} else if (showSuccessMessage && syncedCount > 0) {
 				setError(null)
 				setSuccessMessage(`Auto-uploaded ${syncedCount} pending ${syncedCount === 1 ? 'entry' : 'entries'}.`)
-			} else if (permanentErrorMessage) {
-				setError(permanentErrorMessage)
 			}
 		},
 		[confirmSavedScores, markContestantsAsSaved, refreshQueuedUploads, scheduleDraftWrite, submitPayload, token],
@@ -753,7 +768,11 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 
 			scrollToTopAfterSubmit()
 		} catch (submitError) {
-			if (shouldQueueScoreUpload(submitError)) {
+			// D6 (Stage 3): only a save the server refuses for good (400, 404) is not kept: its error shows and the form
+			// keeps the scores. Anything else is queued on this device: a refusal below 500 (a 409: not assigned) with the
+			// server's message, the rest (a server error, the 20 s timeout, a network failure) to upload when it answers.
+			if (judgeUploadOutcome(submitError) === 'keep') {
+				const refusal = submitError instanceof SubmitScoresError && typeof submitError.status === 'number' && submitError.status < 500 ? submitError : null
 				const serverUnreachable = isServerUnreachableScoreUploadError(submitError)
 				const retryLabel = serverUnreachable ? 'the server is reachable' : 'internet is available'
 
@@ -780,6 +799,12 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 				formSinceRef.current.set(activeContestant.id, Date.parse(queuedAt))
 				pendingDraftIdsRef.current.add(activeContestant.id)
 				flushDraftWrites()
+				if (refusal) {
+					// Kept, but the server said no for now: one message, why and who can help; the judge stays on the entry.
+					setSuccessMessage(null)
+					setError(`${refusal.message} ${KEPT_ON_DEVICE}`)
+					return
+				}
 				setError(null)
 
 				if (adminEditMode) {
@@ -1142,7 +1167,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 											roster={<ExamineeRoster variant='unified' examinees={cells.examinees} selected={examinee?.memberLabel} figures={figures} batch={batch('unified', `Batch fill (${examinee?.displayLabel ?? activeContestant.name} + ${split.other.length > 0 ? 'group and other criteria' : 'group criteria'}):`)} />}
 										/>
 									) : null}
-									<JudgeNotices error={error} successMessage={successMessage} queuedCount={queuedUploads.length} isAutoSyncing={isAutoSyncing} />
+									<JudgeNotices error={error} successMessage={successMessage} queuedCount={queuedUploads.length} isAutoSyncing={isAutoSyncing} notSaved={notSaved} onDismissNotSaved={dismissNotSaved} />
 									{view === 'unified' ? (
 										<>
 											{memberPanel(<IndividualSection variant='unified' examinee={examinee} index={examineeIndex} count={cells.examinees.length} entryName={activeContestant.name} inputRow={inputRow} locked={lockedIds} onCell={onCell} />)}

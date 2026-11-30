@@ -1,5 +1,5 @@
 import { detectDirectRatingScoreFields } from '@/lib/direct-rating-config'
-import { getJudgeSessionByToken, submitJudgeScoresByToken } from '@/lib/storage'
+import { getJudgeSessionByToken, JudgeSaveError, submitJudgeScoresByToken } from '@/lib/storage'
 import type { AdminScoreRealtimeUpdate, EventScorer, JudgeSubmission } from '@/lib/types'
 import { refuseUnlessOwnOrigin } from '@/lib/origin-guard'
 
@@ -146,10 +146,20 @@ export async function POST(request: Request, context: { params: Promise<{ token:
 
 	try {
 		const { token } = await context.params
-		const body = (await request.json()) as { scores?: unknown; contestantId?: unknown; contestantDetails?: unknown }
+		// D6 (Stage 3): a body that is not JSON, or not an object, is the page's input (400), never the server's trouble.
+		let parsed: unknown
+		try {
+			parsed = await request.json()
+		} catch {
+			throw new JudgeSaveError('The save could not be read.', 400)
+		}
+		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			throw new JudgeSaveError('The save could not be read.', 400)
+		}
+		const body = parsed as { scores?: unknown; contestantId?: unknown; contestantDetails?: unknown }
 
 		if (typeof body.contestantId !== 'string' || body.contestantId.trim().length === 0) {
-			throw new Error('Contestant ID is required.')
+			throw new JudgeSaveError('Contestant ID is required.', 400)
 		}
 
 		// D5 (Stage 3): only the saved contestant goes to the save, which merges it with the stored row inside its own
@@ -183,8 +193,12 @@ export async function POST(request: Request, context: { params: Promise<{ token:
 			submittedAt: submission.submittedAt,
 		})
 	} catch (error) {
-		const message = messageFromError(error, 'Unable to submit scores.')
-		const status = message.toLowerCase().includes('not found') ? 404 : 400
-		return Response.json({ error: message }, { status })
+		// D6 (Stage 3): a refusal of the save keeps its status; anything else (a database error, say) is a 503, so the
+		// page keeps the save and tries it again. Its detail stays in the server log, never in the answer.
+		if (error instanceof JudgeSaveError) {
+			return Response.json({ error: error.message }, { status: error.status })
+		}
+		console.error('Judge save failed:', messageFromError(error, 'unknown error'))
+		return Response.json({ error: 'The server could not save the scores just now.' }, { status: 503 })
 	}
 }

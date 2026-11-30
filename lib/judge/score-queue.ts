@@ -21,7 +21,21 @@ export interface QueuedScoreUpload {
 }
 
 export const QUEUED_SCORE_UPLOADS_STORAGE_KEY = 'eventscorer:queued-score-uploads:v1'
+export const NOT_SAVED_UPLOADS_STORAGE_KEY = 'eventscorer:not-saved-uploads:v1'
 export const AUTO_SYNC_INTERVAL_MS = 15_000
+
+/** A save the server refused for good (D6): shown on the judge page under Not saved until the judge dismisses it. */
+export interface NotSavedUpload {
+	id: string
+	token: string
+	contestantId: string
+	contestantName: string
+	message: string
+	refusedAt: string
+	payload: SubmitScoresRequestBody
+}
+
+export type JudgeUploadOutcome = 'done' | 'keep' | 'refused'
 
 export class SubmitScoresError extends Error {
 	status?: number
@@ -184,22 +198,6 @@ export function removeQueuedScoreUpload(uploadId: string, expectedQueuedAt?: str
 	writeQueuedScoreUploads(nextQueue)
 }
 
-export function shouldQueueScoreUpload(error: unknown): boolean {
-	if (typeof navigator !== 'undefined' && !navigator.onLine) {
-		return true
-	}
-
-	if (error instanceof TypeError) {
-		return true
-	}
-
-	if (error instanceof SubmitScoresError && typeof error.status === 'number' && error.status >= 500) {
-		return true
-	}
-
-	return false
-}
-
 export function isServerUnreachableScoreUploadError(error: unknown): boolean {
 	if (typeof navigator !== 'undefined' && !navigator.onLine) {
 		return true
@@ -213,6 +211,11 @@ export function isServerUnreachableScoreUploadError(error: unknown): boolean {
 		return true
 	}
 
+	// D6 (Stage 3): the save's 20 s timeout means the server did not answer in time.
+	if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+		return true
+	}
+
 	if (error instanceof Error) {
 		const normalizedMessage = error.message.toLowerCase()
 		if (normalizedMessage.includes('upstream') || normalizedMessage.includes('unavailable') || normalizedMessage.includes('network')) {
@@ -221,4 +224,66 @@ export function isServerUnreachableScoreUploadError(error: unknown): boolean {
 	}
 
 	return false
+}
+
+/**
+ * What becomes of a judge save after one upload try (D6, Stage 3), from the answer's status or the error thrown: a 2xx is
+ * done; a 400 or a 404 is refused for good (the save moves to Not saved); anything else is kept for another try: a 409
+ * (not assigned, until the organiser changes that), a server error, the 20 s timeout, a network failure, an error with
+ * no status. A save is never dropped.
+ */
+export function judgeUploadOutcome(statusOrError: unknown): JudgeUploadOutcome {
+	const status = typeof statusOrError === 'number' ? statusOrError : statusOrError instanceof SubmitScoresError ? statusOrError.status : undefined
+	if (status === undefined) return 'keep'
+	if (status >= 200 && status < 300) return 'done'
+	if (status === 400 || status === 404) return 'refused'
+	return 'keep'
+}
+
+function readNotSavedUploads(): NotSavedUpload[] {
+	if (typeof window === 'undefined') return []
+	try {
+		const raw = window.localStorage.getItem(NOT_SAVED_UPLOADS_STORAGE_KEY)
+		if (!raw) return []
+		const parsed: unknown = JSON.parse(raw)
+		if (!Array.isArray(parsed)) return []
+		return parsed.filter(
+			(entry): entry is NotSavedUpload =>
+				isRecord(entry) &&
+				['id', 'token', 'contestantId', 'contestantName', 'message', 'refusedAt'].every((key) => typeof entry[key] === 'string') &&
+				isRecord(entry.payload),
+		)
+	} catch {
+		return []
+	}
+}
+
+/** Throws when the device refuses the write: the caller then keeps the save queued instead. */
+function writeNotSavedUploads(entries: NotSavedUpload[]): void {
+	if (typeof window === 'undefined') return
+	if (entries.length === 0) {
+		window.localStorage.removeItem(NOT_SAVED_UPLOADS_STORAGE_KEY)
+		return
+	}
+	window.localStorage.setItem(NOT_SAVED_UPLOADS_STORAGE_KEY, JSON.stringify(entries))
+}
+
+export function listNotSavedUploadsForToken(token: string): NotSavedUpload[] {
+	const normalizedToken = token.trim()
+	if (!normalizedToken) return []
+	return readNotSavedUploads()
+		.filter((entry) => entry.token === normalizedToken)
+		.sort((left, right) => new Date(left.refusedAt).getTime() - new Date(right.refusedAt).getTime())
+}
+
+/** Moves a refused save to Not saved: one item per judge link and contestant, a newer refusal replacing the older one. */
+export function addNotSavedUpload(upload: QueuedScoreUpload, message: string, refusedAt: string): void {
+	const entry: NotSavedUpload = { id: upload.id, token: upload.token, contestantId: upload.contestantId, contestantName: upload.contestantName, message, refusedAt, payload: upload.payload }
+	writeNotSavedUploads([...readNotSavedUploads().filter((existing) => existing.id !== entry.id), entry])
+}
+
+export function dismissNotSavedUpload(id: string): void {
+	const entries = readNotSavedUploads()
+	const next = entries.filter((entry) => entry.id !== id)
+	if (next.length !== entries.length) writeNotSavedUploads(next)
 }
