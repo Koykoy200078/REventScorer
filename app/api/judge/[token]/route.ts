@@ -2,6 +2,7 @@ import { detectDirectRatingScoreFields } from '@/lib/direct-rating-config'
 import { getJudgeSessionByToken, JudgeSaveError, submitJudgeScoresByToken } from '@/lib/storage'
 import type { AdminScoreRealtimeUpdate, EventScorer, JudgeSubmission } from '@/lib/types'
 import { refuseUnlessOwnOrigin } from '@/lib/origin-guard'
+import { broadcastScoreUpdate } from '@/lib/score-broadcast'
 
 export const dynamic = 'force-dynamic'
 
@@ -28,7 +29,7 @@ function normalizeOrigin(rawOrigin: string): string | null {
 	}
 }
 
-function getBroadcastOrigins(_request: Request): string[] {
+function getBroadcastOrigins(): string[] {
 	const backendPort = parseBackendPort(process.env.NEXT_PUBLIC_BACKEND_PORT || process.env.PORT, 3007)
 	const backendHttpPort = parseBackendPort(process.env.NEXT_PUBLIC_BACKEND_HTTP_PORT || process.env.BACKEND_HTTP_PORT, backendPort)
 	const origins: string[] = []
@@ -95,38 +96,6 @@ function countSubmittedJudges(event: EventScorer): number {
 	}, 0)
 }
 
-async function broadcastScoreUpdate(request: Request, payload: AdminScoreRealtimeUpdate): Promise<void> {
-	const body = JSON.stringify(payload)
-	const broadcastSecret = (process.env.EVENTSCORER_ADMIN_SECRET ?? '').trim()
-	let lastError: unknown = null
-
-	for (const origin of getBroadcastOrigins(request)) {
-		const targetUrl = `${origin}/api/eventscorer/broadcast`
-
-		try {
-			const response = await fetch(targetUrl, {
-				method: 'POST',
-				headers: {
-					'Content-Type': 'application/json',
-					...(broadcastSecret ? { 'x-eventscorer-admin-secret': broadcastSecret } : {}),
-				},
-				body,
-				cache: 'no-store',
-			})
-
-			if (response.ok) return
-
-			console.warn(`[eventscorer] Broadcast failed via ${targetUrl} (status ${response.status})`)
-			lastError = new Error(`Broadcast returned status ${response.status}`)
-		} catch (error) {
-			lastError = error
-			console.warn(`[eventscorer] Broadcast transport failure via ${targetUrl}: ${messageFromError(error, 'unknown error')}`)
-		}
-	}
-
-	throw lastError instanceof Error ? lastError : new Error('Broadcast failed for all backend origins')
-}
-
 export async function GET(request: Request, context: { params: Promise<{ token: string }> }): Promise<Response> {
 	void request
 	const { token } = await context.params
@@ -180,11 +149,8 @@ export async function POST(request: Request, context: { params: Promise<{ token:
 			totalJudgeCount: submission.event.judges.length,
 		}
 
-		try {
-			await broadcastScoreUpdate(request, realtimePayload)
-		} catch (error) {
-			console.error('Failed to broadcast score update:', messageFromError(error, 'unknown error'))
-		}
+		// B42 (Stage 3): the scores are stored; the live update waits at most 2 s and never fails the save.
+		await broadcastScoreUpdate(realtimePayload, { origins: getBroadcastOrigins() })
 
 		return Response.json({
 			ok: true,
