@@ -3,7 +3,7 @@
 import { useId, useRef, useState } from 'react'
 import { buttonClassName } from '@/components/ui/button'
 import Dialog from '@/components/ui/dialog'
-import { DIALOG_TEXT, ERROR_TEXT, EYEBROW, FIELD, FIELD_DANGER, LOG_BOX } from '@/components/ui/form-styles'
+import { DIALOG_TEXT, ERROR_TEXT, EYEBROW, FIELD, FIELD_DANGER } from '@/components/ui/form-styles'
 import { cx } from '@/lib/ui/cx'
 
 export default function DbBackupButtons() {
@@ -13,7 +13,7 @@ export default function DbBackupButtons() {
 	const [passwordError, setPasswordError] = useState('')
 	const [isProcessing, setIsProcessing] = useState(false)
 	const [selectedFile, setSelectedFile] = useState<File | null>(null)
-	const [importLogs, setImportLogs] = useState<{ success: boolean; stdout?: string; stderr?: string; error?: string } | null>(null)
+	const [importLogs, setImportLogs] = useState<{ success: boolean; backupFile?: string; error?: string } | null>(null)
 	
 	const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -177,26 +177,16 @@ export default function DbBackupButtons() {
 			>
 				{importLogs ? (
 					<div className='flex flex-col gap-4'>
-						{importLogs.error ? <p className={ERROR_TEXT}>{importLogs.error}</p> : null}
-						{importLogs.stdout || importLogs.stderr ? (
-							<div className={cx(LOG_BOX, 'max-h-60 overflow-y-auto')}>
-								{importLogs.stdout ? (
-									<div className='whitespace-pre-wrap break-words'>
-										<span className='font-bold text-sky-400'>[STDOUT]</span>
-										<br />
-										{importLogs.stdout}
-									</div>
-								) : null}
-								{importLogs.stderr ? (
-									<div className='whitespace-pre-wrap break-words mt-2'>
-										<span className='font-bold text-rose-400'>[STDERR]</span>
-										<br />
-										{importLogs.stderr}
-									</div>
-								) : null}
-							</div>
+						{/* S13: the backup taken before the import, and the error; mysql's own output stays in the server log. */}
+						{importLogs.success ? (
+							<p className={DIALOG_TEXT} data-testid='import-backup'>
+								{importLogs.backupFile ? `Backup saved as ${importLogs.backupFile}.` : 'The database was imported.'}
+							</p>
 						) : (
-							<p className={DIALOG_TEXT}>No logs output available.</p>
+							<p className={ERROR_TEXT} data-testid='import-error'>
+								{importLogs.error ?? 'Failed to import database.'}
+								{importLogs.backupFile ? ` Backup: ${importLogs.backupFile}.` : ''} Details are in the server log.
+							</p>
 						)}
 					</div>
 				) : (

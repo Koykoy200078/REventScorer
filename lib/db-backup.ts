@@ -1,0 +1,132 @@
+// S13 (ShareME review, Phase 3 Task 14): a safer Import DB. Before an uploaded dump runs, the whole file is read once
+// and refused if a statement names another database; then the current database is backed up; then the dump is
+// streamed into mysql with the database statements removed, so nothing in the file can leave this app's database.
+// The line rules are the same as ShareME's scripts/test-db-reset.js (copied: this public repo must not import
+// ShareME files). mysql and mysqldump run with no shell, the password in MYSQL_PWD.
+import { spawn } from 'node:child_process'
+import { createReadStream } from 'node:fs'
+import * as fs from 'node:fs/promises'
+import * as path from 'node:path'
+import * as readline from 'node:readline'
+
+export type DbConnection = { host: string; port: number; user: string; password: string; database: string }
+
+// A dump line that creates, drops or switches databases, optionally inside a versioned comment (/*!40000 USE x */).
+// USE may quote the name with backticks, double or single quotes, with or without a space.
+const DB_STATEMENT = /^\s*(?:\/\*!\d*\s*)?(?:(?:CREATE|DROP)\s+(?:DATABASE|SCHEMA)\b|USE(?:\s*[`"']|\s+\w))/i
+// Server-wide state a dump of a GTID server sets: it needs admin rights and is never wanted here.
+const SERVER_STATE = /^\s*(?:\/\*!\d*\s*)?SET\s+@@(?:GLOBAL\.GTID_PURGED|SESSION\.SQL_LOG_BIN)\b/i
+// A statement head that names a table in a given database (INSERT INTO `other`.`t`): it would run there even with
+// every USE removed. Data rows ("(…" or "\t(…") and comments are never statement heads.
+const QUALIFIED_HEAD =
+	/^\s*(?:\/\*!\d*\s*)?(?:(?:INSERT|REPLACE)(?:\s+IGNORE)?\s+INTO|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE|DROP\s+TABLE(?:\s+IF\s+EXISTS)?|LOCK\s+TABLES|DELETE\s+FROM|UPDATE|TRUNCATE(?:\s+TABLE)?)\s+(?:`([^`]+)`|([A-Za-z0-9_$]+))\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_$]+)/i
+
+const KEEP_BACKUPS = 20
+
+/** The line, or null for a line that creates, drops or switches databases or sets server-wide state. */
+export function filterDumpLine(line: string): string | null {
+	return DB_STATEMENT.test(line) || SERVER_STATE.test(line) ? null : line
+}
+
+/** The database a statement head names, when it is not `database`; else null. */
+export function otherDatabaseIn(line: string, database: string): string | null {
+	const match = QUALIFIED_HEAD.exec(line)
+	if (!match) return null
+	const named = match[1] || match[2]
+	return named.toLowerCase() === database.toLowerCase() ? null : named
+}
+
+/** Reads the whole file; the first statement that names another database, or null. */
+export async function findOtherDatabase(filePath: string, database: string): Promise<{ database: string; line: number } | null> {
+	const lines = readline.createInterface({ input: createReadStream(filePath, { encoding: 'utf8' }), crlfDelay: Infinity })
+	let number = 0
+	for await (const line of lines) {
+		number += 1
+		const named = otherDatabaseIn(line, database)
+		if (named) {
+			lines.close()
+			return { database: named, line: number }
+		}
+	}
+	return null
+}
+
+function stamp(date: Date): string {
+	const two = (n: number) => String(n).padStart(2, '0')
+	return `${date.getFullYear()}${two(date.getMonth() + 1)}${two(date.getDate())}-${two(date.getHours())}${two(date.getMinutes())}${two(date.getSeconds())}`
+}
+
+function run(command: string, args: string[], password: string, stdin?: (child: ReturnType<typeof spawn>) => Promise<void>): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const child = spawn(command, args, { env: { ...process.env, MYSQL_PWD: password }, stdio: [stdin ? 'pipe' : 'ignore', 'ignore', 'pipe'], windowsHide: true })
+		let stderr = ''
+		child.stderr?.on('data', (chunk) => (stderr += chunk))
+		child.on('error', reject)
+		child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${command} exited ${code}: ${stderr.trim().slice(0, 2000)}`))))
+		if (stdin) {
+			stdin(child).catch((error) => {
+				child.kill()
+				reject(error)
+			})
+		}
+	})
+}
+
+/**
+ * Backs up `database` with mysqldump into `dir` as pre-import-YYYYMMDD-HHMMSS.sql (one database, no CREATE DATABASE
+ * or USE, utf8mb4) and keeps the newest 20 such files. Returns the file name.
+ */
+export async function backupDatabase(connection: DbConnection & { dir: string; now?: Date }): Promise<string> {
+	await fs.mkdir(connection.dir, { recursive: true })
+	let name = `pre-import-${stamp(connection.now ?? new Date())}.sql`
+	for (let n = 1; await fs.stat(path.join(connection.dir, name)).then(() => true, () => false); n += 1) {
+		name = `pre-import-${stamp(new Date((connection.now ?? new Date()).getTime() + n * 1000))}.sql`
+	}
+	const file = path.join(connection.dir, name)
+	await run(
+		'mysqldump',
+		['-h', connection.host, '-P', String(connection.port), '-u', connection.user, '--single-transaction', '--no-tablespaces', '--routines', '--set-gtid-purged=OFF', '--default-character-set=utf8mb4', `--result-file=${file}`, connection.database],
+		connection.password,
+	)
+	const old = (await fs.readdir(connection.dir)).filter((entry) => /^pre-import-\d{8}-\d{6}\.sql$/.test(entry)).sort().reverse().slice(KEEP_BACKUPS)
+	await Promise.all(old.map((entry) => fs.unlink(path.join(connection.dir, entry)).catch(() => {})))
+	return name
+}
+
+/** Streams `filePath` into `database` through mysql, line by line, without the lines filterDumpLine removes. */
+export async function importDump(connection: DbConnection & { filePath: string }): Promise<void> {
+	await run(
+		'mysql',
+		['-h', connection.host, '-P', String(connection.port), '-u', connection.user, '--default-character-set=utf8mb4', `--database=${connection.database}`],
+		connection.password,
+		async (child) => {
+			const input = child.stdin
+			if (!input) throw new Error('mysql has no input')
+			input.on('error', () => {
+				/* mysql stopped early: its exit code and output report why */
+			})
+			// mysql may stop part-way (an SQL error): then stop writing instead of waiting for room that never comes.
+			let stopped = false
+			child.once('close', () => (stopped = true))
+			const lines = readline.createInterface({ input: createReadStream(connection.filePath, { encoding: 'utf8' }), crlfDelay: Infinity })
+			for await (const line of lines) {
+				if (stopped || input.destroyed) break
+				const kept = filterDumpLine(line)
+				if (kept === null) continue
+				if (!input.write(`${kept}\n`)) {
+					await new Promise<void>((resolve) => {
+						const done = () => {
+							input.off('drain', done)
+							child.off('close', done)
+							resolve()
+						}
+						input.once('drain', done)
+						child.once('close', done)
+					})
+				}
+			}
+			lines.close()
+			if (!input.destroyed) input.end()
+		},
+	)
+}
