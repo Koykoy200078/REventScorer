@@ -3024,6 +3024,10 @@ export class JudgeSaveError extends Error {
 	}
 }
 
+/** A judge save's time (B88): the page waits 20 s, so the server gives up within 15 s, each lock wait at most 5 s. */
+export const JUDGE_SAVE_BUDGET_MS = 15_000
+const JUDGE_SAVE_LOCK_WAIT_SECONDS = 5
+
 /** A check of the sent scores or details that fails is the page's input: a 400, never a retry. */
 function asInputError<T>(run: () => T): T {
 	try {
@@ -3039,10 +3043,15 @@ function asInputError<T>(run: () => T): T {
  * Only this contestant's cells (merged cell by cell with the stored row, D39) and, when sent, its details are
  * validated and replaced; the other contestants' rows are left as they are. `scores` is that contestant's row;
  * `contestantDetails` undefined keeps the stored details (B45), an object (even empty) replaces them.
+ *
+ * The page gives a save 20 s, then keeps it and may send a newer one (B88). So a save has 15 s (`budgetMs`): each lock
+ * wait is cut at 5 s, no try starts after the budget, and a save that reaches its COMMIT later rolls back instead.
+ * It then answers 503, and the page keeps it.
  */
 export async function submitJudgeScoresByToken(
 	token: string,
 	input: { contestantId: string; scores?: unknown; contestantDetails?: unknown },
+	{ budgetMs = JUDGE_SAVE_BUDGET_MS }: { budgetMs?: number } = {},
 ): Promise<{ event: EventScorer; judge: EventJudge; submittedAt: string }> {
 	const normalizedToken = compactWhitespace(token)
 	if (!normalizedToken) {
@@ -3050,10 +3059,18 @@ export async function submitJudgeScoresByToken(
 	}
 	const contestantId = input.contestantId
 
+	const deadline = Date.now() + budgetMs
+	const outOfTime = () => new Error('The save ran out of time.')
 	const pool = await getPool()
 	return withTxRetry(async () => {
+		if (Date.now() >= deadline) throw outOfTime()
 		const connection = await pool.getConnection()
+		let lockWaitSet = false
 		try {
+			const left = deadline - Date.now()
+			if (left <= 0) throw outOfTime()
+			await connection.query('SET SESSION innodb_lock_wait_timeout = ?', [Math.max(1, Math.min(JUDGE_SAVE_LOCK_WAIT_SECONDS, Math.ceil(left / 1000)))])
+			lockWaitSet = true
 			await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
 			await connection.beginTransaction()
 
@@ -3070,8 +3087,9 @@ export async function submitJudgeScoresByToken(
 			}
 			const judgeLookup = judgeRows[0]
 
-			// The event stays as it is while this save runs (an editor save waits), and this judge's submission row is
-			// locked before it is read: a second save of the same judge waits here, then reads this one's committed cells.
+			// The event row is held FOR SHARE while this save runs (an editor's write of it waits; the copy of the event it
+			// works from may still be older, D8), and this judge's submission row is locked before it is read: a second save
+			// of the same judge waits here, then reads this one's committed cells.
 			const eventLock = await selectRows<RowDataPacket>(connection, `SELECT id FROM ${TABLE_EVENTS} WHERE id = ? FOR SHARE`, [judgeLookup.event_id])
 			if (eventLock.length === 0) {
 				throw new JudgeSaveError('Event not found.', 404)
@@ -3123,6 +3141,8 @@ export async function submitJudgeScoresByToken(
 				}
 			}
 			await replaceSavedContestantIds(connection, submissionId, savedContestantIds)
+			// Past its budget the page may already hold a newer save of this contestant: this one must not land after it.
+			if (Date.now() >= deadline) throw outOfTime()
 			await connection.commit()
 
 			// The answer's event (its judge counts) as it now stands for this judge.
@@ -3144,6 +3164,8 @@ export async function submitJudgeScoresByToken(
 			await connection.rollback().catch(() => {})
 			throw error
 		} finally {
+			// The pooled connection goes back with the server's own lock wait.
+			if (lockWaitSet) await connection.query('SET SESSION innodb_lock_wait_timeout = DEFAULT').catch(() => {})
 			connection.release()
 		}
 	})
