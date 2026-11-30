@@ -60,9 +60,10 @@ function sentScore(value: number): number {
 /**
  * Whether a contestant's inputs differ from its baseline. Only the cells the contestant shows are
  * compared (a save sends 0 for the others), and not the admin-provided NOAT cell, which the judge
- * cannot change. Details are compared trimmed, as the save trims them, and not at all when all
- * three are empty: the save then sends none for the contestant and the server keeps the old ones
- * (F6), so no save could make them equal.
+ * cannot change. Details are compared trimmed, as the save trims them. All three empty is a change
+ * only when the baseline had details (D34: the save then sends an empty object and the server drops
+ * them); empty before and after is none (the save sends no details, B45). Details not known at all
+ * (undefined: a draft written without them) are never a change.
  */
 export function hasUnsavedChanges(criteria: EventCriterion[], contestant: EventContestant, values: Record<string, string> | undefined, details: ContestantDetailsInput | undefined, baseline: ContestantBaseline | undefined, lockedSubCriterionIds: ReadonlySet<string> = new Set()): boolean {
 	for (const criterion of criteria) {
@@ -74,9 +75,10 @@ export function hasUnsavedChanges(criteria: EventCriterion[], contestant: EventC
 		}
 	}
 
-	if (DETAIL_FIELDS.every((field) => (details?.[field] ?? '').trim() === '')) return false
+	if (details === undefined) return false
+	if (DETAIL_FIELDS.every((field) => details[field].trim() === '')) return DETAIL_FIELDS.some((field) => (baseline?.details[field] ?? '').trim() !== '')
 	for (const field of DETAIL_FIELDS) {
-		if ((details?.[field] ?? '').trim() !== (baseline?.details[field] ?? '').trim()) return true
+		if (details[field].trim() !== (baseline?.details[field] ?? '').trim()) return true
 	}
 
 	return false
@@ -104,7 +106,7 @@ export function queuedSaveBaseline(rawCriteria: EventCriterion[], directRatingCo
  * save's queue time, so it names the queued save it was written after (lib/judge/draft-store.ts).
  */
 export function draftToKeep(criteria: EventCriterion[], contestant: EventContestant, source: Pick<ContestantDraft, 'values' | 'details'>, baseline: ContestantBaseline | undefined, queued: QueuedSave | undefined, lockedSubCriterionIds: ReadonlySet<string> = new Set()): ContestantDraftInput | null {
-	const details = restoredDetails(undefined, source.details)
+	const details = source.details ? restoredDetails(undefined, source.details) : undefined
 	const unsaved = hasUnsavedChanges(criteria, contestant, source.values, details, baseline, lockedSubCriterionIds) || (queued !== undefined && hasUnsavedChanges(criteria, contestant, source.values, details, queued, lockedSubCriterionIds))
 	if (!unsaved) return null
 	return {
