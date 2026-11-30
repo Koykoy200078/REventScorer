@@ -12,6 +12,7 @@ import { buttonClassName } from '@/components/ui/button'
 import Dialog from '@/components/ui/dialog'
 import LeaveGuard, { useFormChanges } from '@/components/leave-guard'
 import { BODY_SM, BOX, BOX_SKY, CHECKBOX, CHIP_EMERALD, CHIP_NEUTRAL, CHIP_SKY_XS, DIALOG_TEXT, ERROR_BOX, ERROR_TEXT, EYEBROW, FIELD, FIELD_MONO, FIELD_STRONG, GROUP_BOX, H1, H2, H3, HELP, LABEL, LABEL_SM, LEDE, LINK, LIST_BOX, OPTION_ROW, PANEL, PANEL_SKY, TABLE_SHELL, TBODY_ROW, TEXT_EMERALD, TEXT_MUTED, THEAD_ROW, TH_FIRST, TH_LAST, TOGGLE_ON, WELL, WELL_SKY } from '@/components/ui/form-styles'
+import { onPageOrigin } from '@/lib/create/page-origin'
 import { cx } from '@/lib/ui/cx'
 
 type JudgeDraft = {
@@ -713,7 +714,8 @@ export function RatingSheet() {
 					}))
 				})
 			} else {
-				setCreated(responseData as CreateEventApiResponse)
+				// LAN names: a new sheet's links use this page's address (scorer.local), as the Create form's do.
+				setCreated(onPageOrigin(responseData as CreateEventApiResponse, window.location.origin))
 			}
 			
 			setPublishedAt(new Date().toISOString())

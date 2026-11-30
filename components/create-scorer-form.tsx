@@ -13,6 +13,7 @@ import type { ContestantEntryType, CreateEventResponse, CriterionInput, EventPro
 import LeaveGuard, { useFormChanges } from '@/components/leave-guard'
 import { buttonClassName } from '@/components/ui/button'
 import { BODY, BOX, BOX_SKY, CELL_LABEL, CHECKBOX, CHIP_EMERALD, ENTRY_TYPE_GROUP, ENTRY_TYPE_INDIVIDUAL, ERROR_BOX, EYEBROW, FIELD, H1, H2, H3, HELP, LABEL, LABEL_SM, LEDE, LINK, NOTE_BOX, OPTION_CHIP, PANEL, PANEL_SKY, TABLE_CAPTION, TABLE_DIVIDE, TABLE_HEAD, TABLE_ROW, TABLE_SHELL, VALUE, WELL } from '@/components/ui/form-styles'
+import { onPageOrigin } from '@/lib/create/page-origin'
 import { cx } from '@/lib/ui/cx'
 
 type ContestantDraft = {
@@ -624,15 +625,7 @@ export function CreateScorerForm() {
 				throw new Error(responseData.error ?? 'Unable to create scorer event.')
 			}
 
-			if (typeof window !== 'undefined') {
-				const origin = window.location.origin
-				responseData.adminUrl = responseData.adminUrl.replace(/^https?:\/\/[^/]+/, origin)
-				for (const link of responseData.judgeLinks) {
-					link.url = link.url.replace(/^https?:\/\/[^/]+/, origin)
-				}
-			}
-
-			setCreated(responseData)
+			setCreated(typeof window !== 'undefined' ? onPageOrigin(responseData, window.location.origin) : responseData)
 			formChanges.markUnchanged()
 			setShowPreview(false)
 		} catch (submitError) {
