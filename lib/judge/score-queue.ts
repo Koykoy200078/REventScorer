@@ -64,6 +64,8 @@ export function readQueuedScoreUploads(): QueuedScoreUpload[] {
 		}
 
 		const normalized: QueuedScoreUpload[] = []
+		// D33 (Stage 3): an item an older page queued carries the whole score sheet; it is cut to its contestant.
+		let migrated = false
 
 		for (const entry of parsed) {
 			if (!isRecord(entry)) {
@@ -92,6 +94,13 @@ export function readQueuedScoreUploads(): QueuedScoreUpload[] {
 				continue
 			}
 
+			const detailsRecord = payloadContestantDetails as Record<string, unknown> | undefined
+			if (Object.keys(payloadScores).some((key) => key !== payloadContestantId) || (detailsRecord !== undefined && Object.keys(detailsRecord).some((key) => key !== payloadContestantId))) {
+				migrated = true
+			}
+			const ownRow = isRecord(payloadScores[payloadContestantId]) ? (payloadScores[payloadContestantId] as ScoreMatrix[string]) : {}
+			const ownDetails = detailsRecord !== undefined && isRecord(detailsRecord[payloadContestantId]) ? (detailsRecord[payloadContestantId] as JudgeContestantDetailsMap[string]) : undefined
+
 			normalized.push({
 				id: typeof entry.id === 'string' && entry.id.trim().length > 0 ? entry.id : queuedScoreUploadId(token, contestantId),
 				token,
@@ -99,13 +108,23 @@ export function readQueuedScoreUploads(): QueuedScoreUpload[] {
 				contestantName,
 				payload: {
 					contestantId: payloadContestantId,
-					scores: payloadScores as ScoreMatrix,
-					...(payloadContestantDetails !== undefined ? { contestantDetails: payloadContestantDetails as JudgeContestantDetailsMap } : {}),
+					scores: { [payloadContestantId]: ownRow },
+					...(ownDetails !== undefined ? { contestantDetails: { [payloadContestantId]: ownDetails } } : {}),
 				},
 				queuedAt,
 			})
 		}
 
+		if (migrated) {
+			// Written back once, so the old full sheets stop filling the browser's storage.
+			try {
+				writeQueuedScoreUploads(normalized)
+				lastRead = { raw: window.localStorage.getItem(QUEUED_SCORE_UPLOADS_STORAGE_KEY) ?? '', entries: normalized }
+				return [...normalized]
+			} catch {
+				/* the slices are still used; the next read tries the write again */
+			}
+		}
 		lastRead = { raw, entries: normalized }
 		return [...normalized]
 	} catch {

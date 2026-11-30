@@ -726,7 +726,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 		setSuccessMessage(null)
 
 		const payload = buildScorePayload(contestants, criteria, rawCriteria, scores)
-		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, payload, contestantDetails)
+		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, payload, contestantDetails, baselinesRef.current[activeContestant.id]?.details)
 		const currentName = activeContestant.name
 		const nextIndex = advanceTarget(activeContestantIndex, contestants.length, adminEditMode)
 

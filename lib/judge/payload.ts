@@ -1,4 +1,4 @@
-import { buildContestantDetailsPayload } from '@/lib/judge/matrix'
+import { contestantDetailsPayload } from '@/lib/judge/matrix'
 import type { InputContestantDetailsMap, InputScoreMatrix } from '@/lib/judge/matrix'
 import { applicableSubCriteriaForContestant } from '@/lib/judge/members'
 import type { SubmitScoresRequestBody } from '@/lib/judge/score-queue'
@@ -68,13 +68,21 @@ export function buildScorePayload(contestants: EventContestant[], criteria: Even
 	return payload
 }
 
-/** The save's body. `contestantDetails` is added only when some contestant has details. */
-export function buildSaveRequest(contestantId: string, scores: ScoreMatrix, contestantDetails: InputContestantDetailsMap): SubmitScoresRequestBody {
-	const contestantDetailsPayload = buildContestantDetailsPayload(contestantDetails)
+/**
+ * The save's body (Stage 3, P5/D33): only the contestant being saved; the server keeps the others as they are. Its
+ * details go along when there are any, or as an empty object when the judge cleared details that had something at
+ * the last save or load (`baselineDetails`, D34). A form that was and is empty sends none, so the stored details
+ * are kept (B45): a page open on another device cannot wipe details saved there.
+ */
+export function buildSaveRequest(contestantId: string, scores: ScoreMatrix, contestantDetails: InputContestantDetailsMap, baselineDetails?: InputContestantDetailsMap[string]): SubmitScoresRequestBody {
+	const details = contestantDetails[contestantId]
+	const sent = details ? contestantDetailsPayload(details) : undefined
+	const hadDetails = baselineDetails ? Object.keys(contestantDetailsPayload(baselineDetails)).length > 0 : false
+	const sendDetails = sent !== undefined && (Object.keys(sent).length > 0 || hadDetails)
 
 	return {
-		scores,
+		scores: { [contestantId]: scores[contestantId] ?? {} },
 		contestantId,
-		...(Object.keys(contestantDetailsPayload).length > 0 ? { contestantDetails: contestantDetailsPayload } : {}),
+		...(sendDetails ? { contestantDetails: { [contestantId]: sent } } : {}),
 	}
 }

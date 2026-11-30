@@ -82,26 +82,16 @@ export function buildInputContestantDetails(contestants: EventContestant[], exis
 	return details
 }
 
-export function buildContestantDetailsPayload(contestantDetails: InputContestantDetailsMap): JudgeContestantDetailsMap {
-	const payload: JudgeContestantDetailsMap = {}
-
-	for (const [contestantId, details] of Object.entries(contestantDetails)) {
-		const strand = details.strand.trim()
-		const remark = details.remark.trim()
-		const additionalInfo = details.additionalInfo.trim()
-
-		if (!strand && !remark && !additionalInfo) {
-			continue
-		}
-
-		payload[contestantId] = {
-			...(strand ? { strand } : {}),
-			...(remark ? { remark } : {}),
-			...(additionalInfo ? { additionalInfo } : {}),
-		}
+/** One contestant's details as sent: the trimmed fields that are not empty; {} when all three are empty (D34). */
+export function contestantDetailsPayload(details: InputContestantDetailsMap[string]): JudgeContestantDetailsMap[string] {
+	const strand = details.strand.trim()
+	const remark = details.remark.trim()
+	const additionalInfo = details.additionalInfo.trim()
+	return {
+		...(strand ? { strand } : {}),
+		...(remark ? { remark } : {}),
+		...(additionalInfo ? { additionalInfo } : {}),
 	}
-
-	return payload
 }
 
 export function formatDate(iso: string): string {
