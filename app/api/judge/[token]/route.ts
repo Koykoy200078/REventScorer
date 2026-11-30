@@ -152,29 +152,14 @@ export async function POST(request: Request, context: { params: Promise<{ token:
 			throw new Error('Contestant ID is required.')
 		}
 
-		const existingSession = await getJudgeSessionByToken(token)
-		const existingMatrix = existingSession?.submission?.scores ?? {}
-		const existingDetails = existingSession?.submission?.contestantDetails ?? {}
+		// D5 (Stage 3): only the saved contestant goes to the save, which merges it with the stored row inside its own
+		// locked transaction. A body may still carry every contestant (an older page or queued upload): the rest is ignored.
+		const incomingScores = body.scores && typeof body.scores === 'object' ? (body.scores as Record<string, unknown>) : {}
+		const incomingDetails = body.contestantDetails && typeof body.contestantDetails === 'object' ? (body.contestantDetails as Record<string, unknown>) : {}
+		// B45: no details for this contestant keeps the stored ones; an object, even empty, replaces them.
+		const contestantDetails = incomingDetails[body.contestantId] ? incomingDetails[body.contestantId] : undefined
 
-		const mergedMatrix = { ...existingMatrix }
-		if (body.scores && typeof body.scores === 'object') {
-			const incomingScores = body.scores as Record<string, Record<string, number>>
-			if (incomingScores[body.contestantId]) {
-				// D39: cell by cell, so a cell the page did not send (a sub-criterion added after it loaded) keeps its stored
-				// value instead of becoming 0. Cells it sends, 0 included, are stored as sent.
-				mergedMatrix[body.contestantId] = { ...(existingMatrix[body.contestantId] ?? {}), ...incomingScores[body.contestantId] }
-			}
-		}
-
-		const mergedDetails = { ...existingDetails }
-		if (body.contestantDetails && typeof body.contestantDetails === 'object') {
-			const incomingDetails = body.contestantDetails as Record<string, any>
-			if (incomingDetails[body.contestantId]) {
-				mergedDetails[body.contestantId] = incomingDetails[body.contestantId]
-			}
-		}
-
-		const submission = await submitJudgeScoresByToken(token, mergedMatrix, body.contestantId, mergedDetails)
+		const submission = await submitJudgeScoresByToken(token, { contestantId: body.contestantId, scores: incomingScores[body.contestantId], contestantDetails })
 
 		const realtimePayload: AdminScoreRealtimeUpdate = {
 			eventId: submission.event.id,

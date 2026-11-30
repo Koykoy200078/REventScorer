@@ -10,6 +10,7 @@ import { deriveDirectRatingConfigFromCriteria, detectDirectRatingScoreFields, no
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
 import { memberIndexFromLabel, shouldExpandIndividualPresentation, splitMemberRowName as splitMemberCriterionName } from '@/lib/member-rows'
 import { assertTestModeDatabase } from '@/lib/test-mode-guard'
+import { withTxRetry } from '@/lib/db-tx-retry'
 import { applySchema, EVENTSCORER_SCHEMA_VERSION, TABLE_EVENTS, TABLE_CONTESTANTS, TABLE_CONTESTANT_PARTICIPANTS, TABLE_JUDGES, TABLE_CRITERIA, TABLE_SUBCRITERIA, TABLE_PRESENTATION_SLOTS, TABLE_PRESENTATION_SLOT_JUDGES, TABLE_SUBMISSIONS, TABLE_SUBMISSION_SAVED_CONTESTANTS, TABLE_SUBMISSION_SCORES, TABLE_SUBMISSION_CONTESTANT_DETAILS } from '@/lib/schema-sql'
 import type {
 	AdminEventEditorInput,
@@ -1090,6 +1091,28 @@ function normalizeScoreMatrix(event: EventScorer, rawMatrix: unknown, options: {
 	}
 
 	return normalized
+}
+
+// D5/D9 (Stage 3): one contestant's cells, as normalizeScoreMatrix treats the contestant being saved: a cell above its
+// maximum is clamped, an absent cell is 0, anything else that is not a number from 0 to the maximum is refused. Only
+// this contestant is checked, so a score another entry kept from before a lowered maximum does not block the save.
+function normalizeContestantScores(event: EventScorer, contestant: EventScorer['contestants'][number], rawRow: Record<string, unknown>): Record<string, number> {
+	const row: Record<string, number> = {}
+	for (const parentCriterion of event.criteria) {
+		for (const subCriterion of parentCriterion.subCriteria) {
+			const incomingValue = rawRow[subCriterion.id] ?? 0
+			const typedValue = typeof incomingValue === 'number' ? incomingValue : Number(incomingValue)
+			const numeric = Number.isFinite(typedValue) && typedValue > subCriterion.maxScore ? subCriterion.maxScore : typedValue
+			if (!Number.isFinite(numeric)) {
+				throw new Error(`Score for ${contestant.name} / ${subCriterion.name} must be a number.`)
+			}
+			if (numeric < 0) {
+				throw new Error(`Score for ${contestant.name} / ${subCriterion.name} must be between 0 and ${subCriterion.maxScore}.`)
+			}
+			row[subCriterion.id] = Math.round(numeric * 1000) / 1000
+		}
+	}
+	return row
 }
 
 function normalizeContestantDetailText(value: unknown, maxLength: number): string | undefined {
@@ -2986,79 +3009,119 @@ export async function getJudgeSessionByToken(token: string): Promise<JudgeSessio
 	}
 }
 
-export async function submitJudgeScoresByToken(token: string, rawScores: unknown, savedContestantId: string, rawContestantDetails?: unknown): Promise<{ event: EventScorer; judge: EventJudge; submittedAt: string }> {
+/**
+ * Saves one judge's scores for one contestant (D5/D9/D21, Stage 3). One transaction, retried on a deadlock or a lock
+ * wait timeout: the event row is held FOR SHARE and this judge's submission row is locked before anything of it is
+ * read, so two saves of one judge run one after the other and each sees the other's committed cells (READ COMMITTED).
+ * Only this contestant's cells (merged cell by cell with the stored row, D39) and, when sent, its details are
+ * validated and replaced; the other contestants' rows are left as they are. `scores` is that contestant's row;
+ * `contestantDetails` undefined keeps the stored details (B45), an object (even empty) replaces them.
+ */
+export async function submitJudgeScoresByToken(
+	token: string,
+	input: { contestantId: string; scores?: unknown; contestantDetails?: unknown },
+): Promise<{ event: EventScorer; judge: EventJudge; submittedAt: string }> {
 	const normalizedToken = compactWhitespace(token)
 	if (!normalizedToken) {
 		throw new Error('Judge link not found.')
 	}
+	const contestantId = input.contestantId
 
 	const pool = await getPool()
-	const connection = await pool.getConnection()
+	return withTxRetry(async () => {
+		const connection = await pool.getConnection()
+		try {
+			await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
+			await connection.beginTransaction()
 
-	try {
-		await connection.beginTransaction()
-
-		const judgeRows = await selectRows<JudgeLookupRow>(
-			connection,
-			`SELECT id, event_id
-			 FROM ${TABLE_JUDGES}
-			 WHERE token = ?
-			 LIMIT 1`,
-			[normalizedToken],
-		)
-
-		if (judgeRows.length === 0) {
-			throw new Error('Judge link not found.')
-		}
-
-		const judgeLookup = judgeRows[0]
-		const event = await loadEventById(connection, judgeLookup.event_id)
-		if (!event) {
-			throw new Error('Event not found.')
-		}
-
-		const judge = event.judges.find((candidate) => candidate.id === judgeLookup.id)
-		if (!judge) {
-			throw new Error('Judge link not found.')
-		}
-
-		if (!isJudgeAssignedToContestant(event, judge.id, savedContestantId)) {
-			throw new Error('You are not assigned to score this presentation.')
-		}
-
-		const normalizedScores = normalizeScoreMatrix(event, rawScores, { clampContestantId: savedContestantId })
-		const submittedAt = new Date().toISOString()
-		const submissionIndex = event.submissions.findIndex((submission) => submission.judgeId === judge.id)
-		const previousSubmission = submissionIndex >= 0 ? event.submissions[submissionIndex] : undefined
-		const normalizedContestantDetails = rawContestantDetails === undefined ? (previousSubmission?.contestantDetails ?? {}) : normalizeContestantDetails(event, rawContestantDetails)
-		const savedContestantIds = buildSavedContestantIds(event, previousSubmission, savedContestantId)
-
-		if (submissionIndex >= 0) {
-			event.submissions[submissionIndex] = {
-				judgeId: judge.id,
-				scores: normalizedScores,
-				submittedAt,
-				savedContestantIds,
-				contestantDetails: Object.keys(normalizedContestantDetails).length > 0 ? normalizedContestantDetails : undefined,
+			const judgeRows = await selectRows<JudgeLookupRow>(
+				connection,
+				`SELECT id, event_id
+				 FROM ${TABLE_JUDGES}
+				 WHERE token = ?
+				 LIMIT 1`,
+				[normalizedToken],
+			)
+			if (judgeRows.length === 0) {
+				throw new Error('Judge link not found.')
 			}
-		} else {
-			event.submissions.push({
+			const judgeLookup = judgeRows[0]
+
+			// The event stays as it is while this save runs (an editor save waits), and this judge's submission row is
+			// locked before it is read: a second save of the same judge waits here, then reads this one's committed cells.
+			const eventLock = await selectRows<RowDataPacket>(connection, `SELECT id FROM ${TABLE_EVENTS} WHERE id = ? FOR SHARE`, [judgeLookup.event_id])
+			if (eventLock.length === 0) {
+				throw new Error('Event not found.')
+			}
+			const submittedAt = new Date().toISOString()
+			const submissionId = await ensureSubmissionRow(connection, judgeLookup.event_id, judgeLookup.id, submittedAt)
+			await selectRows<RowDataPacket>(connection, `SELECT id FROM ${TABLE_SUBMISSIONS} WHERE id = ? FOR UPDATE`, [submissionId])
+
+			const event = await loadEventById(connection, judgeLookup.event_id)
+			if (!event) {
+				throw new Error('Event not found.')
+			}
+			const judge = event.judges.find((candidate) => candidate.id === judgeLookup.id)
+			if (!judge) {
+				throw new Error('Judge link not found.')
+			}
+			const contestant = event.contestants.find((candidate) => candidate.id === contestantId)
+			if (!contestant) {
+				throw new Error('Contestant not found for this event.')
+			}
+			if (!isJudgeAssignedToContestant(event, judge.id, contestantId)) {
+				throw new Error('You are not assigned to score this presentation.')
+			}
+
+			const previousSubmission = event.submissions.find((submission) => submission.judgeId === judge.id)
+			// D39: cell by cell, so a cell the page did not send (a sub-criterion added after it loaded) keeps its stored value.
+			const incomingRow = input.scores && typeof input.scores === 'object' ? (input.scores as Record<string, unknown>) : {}
+			const row = normalizeContestantScores(event, contestant, { ...(previousSubmission?.scores[contestantId] ?? {}), ...incomingRow })
+			const details = input.contestantDetails === undefined ? undefined : (normalizeContestantDetails(event, { [contestantId]: input.contestantDetails })[contestantId] ?? {})
+			const savedContestantIds = buildSavedContestantIds(event, previousSubmission, contestantId)
+
+			// Only this contestant's rows are replaced.
+			await connection.execute(`DELETE FROM ${TABLE_SUBMISSION_SCORES} WHERE submission_id = ? AND contestant_id = ?`, [submissionId, contestantId])
+			const scoreRows = buildPersistableScoreRows(event, { [contestantId]: row })
+			if (scoreRows.length > 0) {
+				const placeholders = scoreRows.map(() => '(?, ?, ?, ?)').join(', ')
+				await connection.execute(
+					`INSERT INTO ${TABLE_SUBMISSION_SCORES} (submission_id, contestant_id, subcriterion_id, score) VALUES ${placeholders}`,
+					scoreRows.flatMap((scoreRow) => [submissionId, scoreRow.contestantId, scoreRow.subCriterionId, scoreRow.score]),
+				)
+			}
+			if (details !== undefined) {
+				await connection.execute(`DELETE FROM ${TABLE_SUBMISSION_CONTESTANT_DETAILS} WHERE submission_id = ? AND contestant_id = ?`, [submissionId, contestantId])
+				for (const detailRow of buildPersistableContestantDetailRows(event, { [contestantId]: details })) {
+					await connection.execute(
+						`INSERT INTO ${TABLE_SUBMISSION_CONTESTANT_DETAILS} (submission_id, contestant_id, strand, remark, additional_info) VALUES (?, ?, ?, ?, ?)`,
+						[submissionId, detailRow.contestantId, detailRow.strand ?? null, detailRow.remark ?? null, detailRow.additionalInfo ?? null],
+					)
+				}
+			}
+			await replaceSavedContestantIds(connection, submissionId, savedContestantIds)
+			await connection.commit()
+
+			// The answer's event (its judge counts) as it now stands for this judge.
+			const contestantDetails = { ...(previousSubmission?.contestantDetails ?? {}) }
+			if (details !== undefined) {
+				if (Object.keys(details).length > 0) contestantDetails[contestantId] = details
+				else delete contestantDetails[contestantId]
+			}
+			const submission = {
 				judgeId: judge.id,
-				scores: normalizedScores,
+				scores: { ...(previousSubmission?.scores ?? {}), [contestantId]: row },
 				submittedAt,
 				savedContestantIds,
-				contestantDetails: Object.keys(normalizedContestantDetails).length > 0 ? normalizedContestantDetails : undefined,
-			})
+				contestantDetails: Object.keys(contestantDetails).length > 0 ? contestantDetails : undefined,
+			}
+			event.submissions = [...event.submissions.filter((candidate) => candidate.judgeId !== judge.id), submission]
+			return { event, judge, submittedAt }
+		} catch (error) {
+			await connection.rollback().catch(() => {})
+			throw error
+		} finally {
+			connection.release()
 		}
-
-		await upsertSubmissionWithScores(connection, event, judge.id, submittedAt, normalizedScores, savedContestantIds, normalizedContestantDetails)
-
-		await connection.commit()
-		return { event, judge, submittedAt }
-	} catch (error) {
-		await connection.rollback()
-		throw error
-	} finally {
-		connection.release()
-	}
+	})
 }
