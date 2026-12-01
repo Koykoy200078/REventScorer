@@ -1,31 +1,10 @@
 import { NextResponse } from 'next/server'
 import { authorizeAdminRequest } from '@/lib/update-auth'
-import { assertTestModeDatabase } from '@/lib/test-mode-guard'
-import { exec } from 'node:child_process'
-import { promisify } from 'node:util'
-import * as fs from 'node:fs/promises'
-import * as path from 'node:path'
-import * as os from 'node:os'
-import { randomUUID } from 'node:crypto'
 import { refuseUnlessOwnOrigin } from '@/lib/origin-guard'
+import { dumpDatabase, eventScorerDbConfig } from '@/lib/db-backup'
 
-const execAsync = promisify(exec)
-
-function getDbConfig() {
-	const host = (process.env.EVENTSCORER_DB_HOST ?? process.env.MYSQL_HOST ?? process.env.DB_HOST ?? '127.0.0.1').trim()
-	const portStr = process.env.EVENTSCORER_DB_PORT ?? process.env.MYSQL_PORT ?? process.env.DB_PORT
-	const port = portStr ? parseInt(portStr, 10) : 3306
-	const user = (process.env.EVENTSCORER_DB_USER ?? process.env.MYSQL_USER ?? process.env.DB_USER ?? '').trim()
-	const password = process.env.EVENTSCORER_DB_PASSWORD ?? process.env.MYSQL_PASSWORD ?? process.env.DB_PASSWORD ?? ''
-	let database = (process.env.EVENTSCORER_DB_NAME ?? process.env.MYSQL_DATABASE ?? process.env.DB_NAME ?? '').trim()
-	
-	// Normalize database name similar to storage-db.ts
-	database = database.replace(/[^a-zA-Z0-9_$]/g, '')
-	assertTestModeDatabase(database)
-	
-	return { host, port, user, password, database }
-}
-
+// D19, D23 (Stage 4): the export is one database (no --databases, so no CREATE DATABASE or USE line names it), dumped
+// through spawn with no shell, as utf8mb4, straight to the answer: no temp file, and the bytes are never decoded.
 export async function POST(request: Request) {
 	// S2: only EventScorer's own pages (or server-to-server calls with no Origin) may write.
 	const refused = refuseUnlessOwnOrigin(request)
@@ -37,38 +16,28 @@ export async function POST(request: Request) {
 		const refusal = authorizeAdminRequest(request, password)
 		if (refusal) return refusal
 
-		const config = getDbConfig()
+		const config = eventScorerDbConfig()
 		if (!config.database) {
 			return NextResponse.json({ error: 'Database name is not configured.' }, { status: 500 })
 		}
 
-		const tempFilePath = path.join(os.tmpdir(), `eventscorer_dump_${randomUUID()}.sql`)
-		
-		// Use --add-drop-table and --routines for a complete dump, including schemas
-		// Add --set-gtid-purged=OFF to prevent GTID conflict errors on import
-		const command = `mysqldump -h "${config.host}" -P ${config.port} -u "${config.user}" --set-gtid-purged=OFF --add-drop-table --routines --databases "${config.database}" --result-file="${tempFilePath}"`
-
+		let dump: Buffer
 		try {
-			await execAsync(command, {
-				env: { ...process.env, MYSQL_PWD: config.password }
-			})
-			
-			const sqlContent = await fs.readFile(tempFilePath, 'utf-8')
-			await fs.unlink(tempFilePath).catch(() => {}) // Cleanup
-
-			return new NextResponse(sqlContent, {
-				status: 200,
-				headers: {
-					'Content-Type': 'application/sql',
-					'Content-Disposition': `attachment; filename="backup-${new Date().toISOString().split('T')[0]}.sql"`,
-				},
-			})
-		} catch (execError: any) {
-			console.error('Database export failed:', execError)
+			dump = await dumpDatabase(config)
+		} catch (dumpError) {
+			console.error('Database export failed:', dumpError instanceof Error ? dumpError.message : 'unknown error')
 			return NextResponse.json({ error: 'Database export failed. Please check server logs.' }, { status: 500 })
 		}
+
+		return new NextResponse(new Uint8Array(dump), {
+			status: 200,
+			headers: {
+				'Content-Type': 'application/sql; charset=utf-8',
+				'Content-Disposition': `attachment; filename="backup-${new Date().toISOString().split('T')[0]}.sql"`,
+			},
+		})
 	} catch (error) {
-		console.error('Export error:', error)
+		console.error('Export error:', error instanceof Error ? error.message : 'unknown error')
 		return NextResponse.json({ error: 'An unexpected error occurred.' }, { status: 500 })
 	}
 }

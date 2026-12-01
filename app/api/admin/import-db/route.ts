@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { randomUUID } from 'node:crypto'
+import { isUtf8 } from 'node:buffer'
 import { refuseUnlessOwnOrigin } from '@/lib/origin-guard'
 import { reapplySchema } from '@/lib/storage-db'
 import { backupDatabase, backupDir, eventScorerDbConfig, findOtherDatabase, importDump } from '@/lib/db-backup'
@@ -50,8 +51,15 @@ export async function POST(request: Request) {
 			return NextResponse.json({ error: 'Database name is not configured.' }, { status: 500 })
 		}
 
+		const bytes = Buffer.from(await file.arrayBuffer())
+		// The charset (Stage 4): the import reads the file as UTF-8; a file that is not would lose its non-ASCII text
+		// without a word, so it is refused before anything runs.
+		if (!isUtf8(bytes)) {
+			return NextResponse.json({ error: 'The file is not UTF-8 text.' }, { status: 400 })
+		}
+
 		tempFilePath = path.join(os.tmpdir(), `eventscorer_import_${randomUUID()}.sql`)
-		await fs.writeFile(tempFilePath, Buffer.from(await file.arrayBuffer()))
+		await fs.writeFile(tempFilePath, bytes)
 
 		// S13/D19: a statement that names another database would run there even without USE: refuse the whole file
 		// before anything runs.

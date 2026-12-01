@@ -111,14 +111,38 @@ export async function backupDatabase(connection: DbConnection & { dir: string; n
 		name = `${prefix}-${stamp(new Date((connection.now ?? new Date()).getTime() + n * 1000))}.sql`
 	}
 	const file = path.join(connection.dir, name)
-	await run(
-		'mysqldump',
-		['-h', connection.host, '-P', String(connection.port), '-u', connection.user, '--single-transaction', '--no-tablespaces', '--routines', '--set-gtid-purged=OFF', '--default-character-set=utf8mb4', `--result-file=${file}`, connection.database],
-		connection.password,
-	)
+	const args = mysqldumpArgs(connection)
+	args.splice(args.length - 1, 0, `--result-file=${file}`)
+	await run('mysqldump', args, connection.password)
 	const old = (await fs.readdir(connection.dir)).filter((entry) => new RegExp(`^${prefix}-\\d{8}-\\d{6}\\.sql$`).test(entry)).sort().reverse().slice(KEEP_BACKUPS)
 	await Promise.all(old.map((entry) => fs.unlink(path.join(connection.dir, entry)).catch(() => {})))
 	return name
+}
+
+/**
+ * The mysqldump arguments for an export or a backup of `database` (D19, Stage 4): the one database by name, so no
+ * CREATE DATABASE or USE line names it and an import goes where the importer says; one transaction instead of table
+ * locks; no tablespaces (which would need the PROCESS privilege); utf8mb4 (the charset); DROP TABLE before each
+ * table, so the dump replaces what is there. The password goes in MYSQL_PWD, never here.
+ */
+export function mysqldumpArgs(connection: DbConnection): string[] {
+	return ['-h', connection.host, '-P', String(connection.port), '-u', connection.user, '--single-transaction', '--no-tablespaces', '--routines', '--set-gtid-purged=OFF', '--add-drop-table', '--default-character-set=utf8mb4', connection.database]
+}
+
+/**
+ * The dump of `database` as bytes, straight from mysqldump's output (D19, D23): no shell and no file left in the
+ * temp folder, and the text is never decoded on the way, so it reaches the browser as mysqldump wrote it.
+ */
+export function dumpDatabase(connection: DbConnection): Promise<Buffer> {
+	return new Promise((resolve, reject) => {
+		const child = spawn('mysqldump', mysqldumpArgs(connection), { env: { ...process.env, MYSQL_PWD: connection.password }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+		const chunks: Buffer[] = []
+		let stderr = ''
+		child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+		child.stderr.on('data', (chunk) => (stderr += chunk))
+		child.on('error', reject)
+		child.on('close', (code) => (code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error(`mysqldump exited ${code}: ${stderr.trim().slice(0, 2000)}`))))
+	})
 }
 
 /**
