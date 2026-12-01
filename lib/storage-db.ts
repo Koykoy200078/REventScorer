@@ -2828,12 +2828,19 @@ async function updateContestantJudgeAssignmentsOnce(eventId: string, contestantI
 	}
 }
 
+// Stage 4 review: the program save (program tag, section, master NOAT) is an event write too: it takes the event lock
+// first (D8), so an editor save waits for it and then meets the D28 check instead of writing over it.
 export async function updateContestantProgramTags(eventId: string, rawAssignments: unknown): Promise<EventScorer> {
+	return withTxRetry(() => updateContestantProgramTagsOnce(eventId, rawAssignments))
+}
+
+async function updateContestantProgramTagsOnce(eventId: string, rawAssignments: unknown): Promise<EventScorer> {
 	const pool = await getPool()
 	const connection = await pool.getConnection()
 
 	try {
 		await connection.beginTransaction()
+		await lockEventForWrite(connection, eventId)
 
 		const event = await loadEventById(connection, eventId)
 		if (!event) {
