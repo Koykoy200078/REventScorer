@@ -659,6 +659,29 @@ export function buildDirectRatingCriteriaFromConfig(configValue: DirectRatingCon
 	]
 }
 
+/**
+ * D17 (Stage 4): Update Rating Sheet builds today's parts; each keeps the id of the loaded event's part of the same
+ * field, so a stored name that differs from today's label does not get a new id and a judge page opened earlier keeps
+ * saving to it. Only ids the loaded event has, each for one field only, are used: a legacy 3-field sheet's single
+ * Interview part stands for all five interview fields, so those stay new.
+ */
+export function withLoadedSubCriterionIds(built: CriterionInput[], loaded: EventCriterion[]): CriterionInput[] {
+	const storedIds = new Set(loaded.flatMap((criterion) => criterion.subCriteria.map((subCriterion) => subCriterion.id)))
+	const fields = detectDirectRatingScoreFields(loaded).filter((field) => storedIds.has(field.subCriterionId))
+	const uses = new Map<string, number>()
+	for (const field of fields) uses.set(field.subCriterionId, (uses.get(field.subCriterionId) ?? 0) + 1)
+	const idByKey = new Map(fields.filter((field) => uses.get(field.subCriterionId) === 1).map((field) => [field.key, field.subCriterionId]))
+	if (idByKey.size === 0) return built
+	return built.map((criterion) => ({
+		...criterion,
+		subCriteria: criterion.subCriteria.map((subCriterion) => {
+			const key = directScoreFieldKeyFromName(subCriterion.name)
+			const id = key ? idByKey.get(key) : undefined
+			return id ? { ...subCriterion, id } : subCriterion
+		}),
+	}))
+}
+
 export function resolveStrandAlignmentBonus(strandValue: string | undefined, configValue: DirectRatingConfig): { alignmentType: 'single' | 'multi' | null; bonusPoints: number } {
 	const config = normalizeDirectRatingConfig(configValue)
 	const strand = typeof strandValue === 'string' ? strandValue.trim() : ''

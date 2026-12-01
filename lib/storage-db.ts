@@ -3067,6 +3067,23 @@ export class JudgeSaveError extends Error {
 export const JUDGE_SAVE_BUDGET_MS = 15_000
 const JUDGE_SAVE_LOCK_WAIT_SECONDS = 5
 
+/** D17 (Stage 4, owner 2026-12-01): the answer to a save holding scores for parts the sheet no longer has. */
+export const RATING_SHEET_CHANGED = 'The rating sheet changed since this page was opened. Reload the page, then enter these scores again.'
+
+/**
+ * D17: whether a judge's row holds a score above 0 for a part the event no longer has (the page was opened before the
+ * sheet changed: renamed or removed parts). Those scores used to be dropped while the save answered 200. A 0 or junk
+ * there is ignored as before, and the judge page's own legacy-migrated-* keys are never such a part.
+ */
+function hasScoreForUnknownPart(event: EventScorer, row: Record<string, unknown>): boolean {
+	const known = new Set(event.criteria.flatMap((criterion) => criterion.subCriteria.map((subCriterion) => subCriterion.id)))
+	return Object.entries(row).some(([key, value]) => {
+		if (known.has(key) || key.startsWith('legacy-migrated-')) return false
+		const score = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN
+		return Number.isFinite(score) && score > 0
+	})
+}
+
 /** A check of the sent scores or details that fails is the page's input: a 400, never a retry. */
 function asInputError<T>(run: () => T): T {
 	try {
@@ -3156,6 +3173,9 @@ export async function submitJudgeScoresByToken(
 			const previousSubmission = event.submissions.find((submission) => submission.judgeId === judge.id)
 			// D39: cell by cell, so a cell the page did not send (a sub-criterion added after it loaded) keeps its stored value.
 			const incomingRow = input.scores && typeof input.scores === 'object' ? (input.scores as Record<string, unknown>) : {}
+			if (hasScoreForUnknownPart(event, incomingRow)) {
+				throw new JudgeSaveError(RATING_SHEET_CHANGED, 400)
+			}
 			const row = asInputError(() => normalizeContestantScores(event, contestant, { ...(previousSubmission?.scores[contestantId] ?? {}), ...incomingRow }))
 			const details = input.contestantDetails === undefined ? undefined : (asInputError(() => normalizeContestantDetails(event, { [contestantId]: input.contestantDetails }))[contestantId] ?? {})
 			const savedContestantIds = buildSavedContestantIds(event, previousSubmission, contestantId)

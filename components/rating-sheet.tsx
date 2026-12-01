@@ -3,7 +3,7 @@
 import { useState, useEffect, useId, useRef, Suspense } from 'react'
 import { useSearchParams } from 'next/navigation'
 
-import { buildDirectRatingCriteriaFromConfig, DIRECT_RATING_TRACK_STRAND_OPTION_GROUPS, normalizeDirectRatingConfig } from '@/lib/direct-rating-config'
+import { buildDirectRatingCriteriaFromConfig, DIRECT_RATING_TRACK_STRAND_OPTION_GROUPS, normalizeDirectRatingConfig, withLoadedSubCriterionIds } from '@/lib/direct-rating-config'
 import { DEFAULT_RUBRIC_LEGEND } from '@/lib/rubric-legend'
 import { scoresDroppedByEditorSave } from '@/lib/admin/judges'
 import { afterRemovingEntry, assignmentFromSlots, planUpdate, rangeTextFor, type Assignment } from '@/lib/rating-sheet/assignments'
@@ -638,7 +638,8 @@ export function RatingSheet() {
 			directRatingConfig: normalizeDirectRatingConfig(directRatingConfig),
 			contestants: contestants,
 			judges: normalizedJudges,
-			criteria: buildDirectRatingCriteriaFromConfig(normalizeDirectRatingConfig(directRatingConfig)),
+			// D17: an Update keeps the ids of the loaded parts, so judge pages opened before it keep saving to them.
+			criteria: editEventId && loadedEvent ? withLoadedSubCriterionIds(buildDirectRatingCriteriaFromConfig(normalizeDirectRatingConfig(directRatingConfig)), loadedEvent.event.criteria) : buildDirectRatingCriteriaFromConfig(normalizeDirectRatingConfig(directRatingConfig)),
 			presentationSlots: updateSlots ?? entries.map((entry, index) => {
 				const entryNumber = index + 1
 				let assignedJudges = judges.filter(j => {
