@@ -18,6 +18,8 @@ export interface JudgeAssignmentSaveBody {
 
 export interface EventEditorSaveBody {
 	eventEditor: AdminEventEditorInput
+	/** D28 (Stage 4): the definition version the editor was made from; the server refuses the save when it changed. */
+	baseVersion?: string
 }
 
 export type AdminSaveRequestBody = ProgramAssignmentSaveBody | JudgeAssignmentSaveBody | EventEditorSaveBody | { programAssignments: Array<{ contestantId: string; programTag: ProgramLabel | null }> }
@@ -146,6 +148,7 @@ export function readQueuedAdminSaveActions(): QueuedAdminSaveAction[] {
 
 				normalizedRequestBody = {
 					eventEditor: eventEditor as unknown as AdminEventEditorInput,
+					...(typeof requestBody.baseVersion === 'string' ? { baseVersion: requestBody.baseVersion } : {}),
 				}
 			}
 

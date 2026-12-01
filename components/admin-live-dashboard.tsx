@@ -117,6 +117,8 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 	const [eventEditorDraft, setEventEditorDraft] = useState<AdminEventEditorInput>(() => synchronizeEventEditorDraft(buildAdminEventEditorSnapshot(initialEvent)))
 	// The draft as last loaded from the event (or saved): an open editor whose draft differs from it has unsaved edits.
 	const [editorBaseline, setEditorBaseline] = useState<AdminEventEditorInput>(eventEditorDraft)
+	// D28 (Stage 4): the definition version of the event the editor's baseline was built from; a save sends it.
+	const [editorBaseVersion, setEditorBaseVersion] = useState<string | undefined>(initialEvent.definitionVersion)
 	const [eventEditorError, setEventEditorError] = useState<string | null>(null)
 	const [eventEditorNotice, setEventEditorNotice] = useState<string | null>(null)
 	const [isSavingEventEditor, setIsSavingEventEditor] = useState(false)
@@ -469,6 +471,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 							const uploaded = synchronizeEventEditorDraft(buildAdminEventEditorSnapshot(responseBody.event))
 							setEventEditorDraft(uploaded)
 							setEditorBaseline(uploaded)
+							setEditorBaseVersion(responseBody.event.definitionVersion)
 							setShowEventEditor(false)
 							setEventEditorError(null)
 							setEventEditorNotice("Queued published event changes uploaded. Judges' scores were kept.")
@@ -807,6 +810,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 		const loaded = synchronizeEventEditorDraft(buildAdminEventEditorSnapshot(event))
 		setEventEditorDraft(loaded)
 		setEditorBaseline(loaded)
+		setEditorBaseVersion(event.definitionVersion)
 		setEventEditorError(null)
 		setEventEditorNotice(null)
 	}, [event])
@@ -824,6 +828,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 			const loaded = synchronizeEventEditorDraft(buildAdminEventEditorSnapshot(responseBody.event))
 			setEventEditorDraft(loaded)
 			setEditorBaseline(loaded)
+			setEditorBaseVersion(responseBody.event.definitionVersion)
 			setEventEditorError(null)
 			setEventEditorNotice(null)
 			setShowEventEditor(true)
@@ -864,7 +869,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 		setIsSavingEventEditor(true)
 
 		try {
-			const responseBody = await patchAdminEvent({ eventEditor: preparedEditor })
+			const responseBody = await patchAdminEvent({ eventEditor: preparedEditor, ...(editorBaseVersion ? { baseVersion: editorBaseVersion } : {}) })
 
 			setEvent(responseBody.event)
 			setCompiled(responseBody.compiled)
@@ -874,6 +879,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 			const saved = synchronizeEventEditorDraft(buildAdminEventEditorSnapshot(responseBody.event))
 			setEventEditorDraft(saved)
 			setEditorBaseline(saved)
+			setEditorBaseVersion(responseBody.event.definitionVersion)
 			setEventEditorNotice("Published event updated. Judges' scores were kept.")
 			setAdminQueueNotice(null)
 			setShowEventEditor(false)
@@ -887,6 +893,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 					kind: 'event-editor',
 					requestBody: {
 						eventEditor: preparedEditor,
+						...(editorBaseVersion ? { baseVersion: editorBaseVersion } : {}),
 					},
 					queuedAt: new Date().toISOString(),
 					summary: 'published event changes',
@@ -904,7 +911,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 		} finally {
 			setIsSavingEventEditor(false)
 		}
-	}, [askToUnlock, event, eventEditorDraft, patchAdminEvent, refreshQueuedAdminSaves, syncQueuedAdminSaves])
+	}, [askToUnlock, editorBaseVersion, event, eventEditorDraft, patchAdminEvent, refreshQueuedAdminSaves, syncQueuedAdminSaves])
 
 	// B56 (owner 2026-11-26): a save that takes a judge off an entry they scored drops that score, as Edit Judge does,
 	// so Save first names those judges and entries and asks. The sign-in retry and the queue save as asked before.

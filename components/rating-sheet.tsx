@@ -241,6 +241,8 @@ export function RatingSheet() {
 	const [assignment, setAssignment] = useState<Assignment | null>(null)
 	const [loadedAssignment, setLoadedAssignment] = useState<Assignment>({})
 	const [loadedEvent, setLoadedEvent] = useState<{ event: EventScorer; judgeBreakdown: JudgeBreakdown[] } | null>(null)
+	// D28 (Stage 4): the definition version an Update is made from.
+	const [loadedVersion, setLoadedVersion] = useState<string | undefined>(undefined)
 	const [ratingRemovals, setRatingRemovals] = useState<Array<{ judgeName: string; contestantName: string }> | null>(null)
 	// Review F5: the admin's answer to the question survives the password box (a 401 retry does not ask again).
 	const confirmedRemovalsRef = useRef(false)
@@ -275,6 +277,7 @@ export function RatingSheet() {
 					setAssignment(loadedAssignmentValue)
 					setLoadedAssignment(loadedAssignmentValue)
 					setLoadedEvent({ event: ev, judgeBreakdown: data.compiled?.judgeBreakdown ?? [] })
+					setLoadedVersion(typeof ev.definitionVersion === 'string' ? ev.definitionVersion : undefined)
 					if (ev.judges && ev.judges.length > 0) {
 						setJudges(ev.judges.map((j: any) => ({ id: j.id, name: j.name, email: j.email || '', assignedRange: rangeTextFor(j.id, loadedEntryIds, loadedAssignmentValue) })))
 					}
@@ -681,7 +684,7 @@ export function RatingSheet() {
 				}
 			}
 
-			const requestBody = editEventId ? { eventEditor: payload } : payload
+			const requestBody = editEventId ? { eventEditor: payload, ...(loadedVersion ? { baseVersion: loadedVersion } : {}) } : payload
 
 			const response = await fetch(url, {
 				method,
@@ -704,6 +707,8 @@ export function RatingSheet() {
 			if (editEventId) {
 				const origin = window.location.origin
 				const ev = responseData.event
+				// D28: the next Update is made from this saved version.
+				setLoadedVersion(typeof ev?.definitionVersion === 'string' ? ev.definitionVersion : undefined)
 				setCreated({
 					eventId: editEventId,
 					adminUrl: `${origin}/admin/${editEventId}`,

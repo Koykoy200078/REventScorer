@@ -1,7 +1,8 @@
 import { cookies } from 'next/headers'
 
 import { compileEventResults } from '@/lib/scoring'
-import { deleteEventById, getEventById, updateContestantJudgeAssignments, updateContestantProgramTags, updateEventDefinition } from '@/lib/storage'
+import { deleteEventById, EventConflictError, getEventById, updateContestantJudgeAssignments, updateContestantProgramTags, updateEventDefinition } from '@/lib/storage'
+import { withDefinitionVersion } from '@/lib/event-version'
 import { redactJudgeSecrets } from '@/lib/judge-redaction'
 import { isUnlockedRequest, UPDATE_AUTH_COOKIE_NAME, verifyUpdateAuthCookieValue } from '@/lib/update-auth'
 import { refuseUnlessOwnOrigin } from '@/lib/origin-guard'
@@ -22,8 +23,10 @@ export async function GET(request: Request, context: { params: Promise<{ eventId
 
 	const compiled = compileEventResults(event)
 	const unlocked = isUnlockedRequest(request)
+	// D28: the version is of the whole event, judge links included, before any redaction.
+	const versioned = withDefinitionVersion(event)
 
-	return Response.json({ event: unlocked ? event : redactJudgeSecrets(event), compiled, judgeLinksLocked: !unlocked })
+	return Response.json({ event: unlocked ? versioned : redactJudgeSecrets(versioned), compiled, judgeLinksLocked: !unlocked })
 }
 
 export async function PATCH(request: Request, context: { params: Promise<{ eventId: string }> }): Promise<Response> {
@@ -44,12 +47,13 @@ export async function PATCH(request: Request, context: { params: Promise<{ event
 			programTag?: unknown
 			programAssignments?: unknown
 			eventEditor?: unknown
+			baseVersion?: unknown
 		}
 
 		let event
 
 		if (body.eventEditor && typeof body.eventEditor === 'object') {
-			event = await updateEventDefinition(eventId, body.eventEditor)
+			event = await updateEventDefinition(eventId, body.eventEditor, typeof body.baseVersion === 'string' ? { baseVersion: body.baseVersion } : {})
 		} else if (Array.isArray(body.programAssignments)) {
 			event = await updateContestantProgramTags(eventId, body.programAssignments)
 		} else if (Object.prototype.hasOwnProperty.call(body, 'programTag')) {
@@ -66,10 +70,15 @@ export async function PATCH(request: Request, context: { params: Promise<{ event
 			event = await updateContestantJudgeAssignments(eventId, body.contestantId, body.judgeIds)
 		}
 
-		const compiled = compileEventResults(event)
+		// D28: the answer's event is read back as GET reads it, so its version is the one the next read gives.
+		const fresh = (await getEventById(event.id)) ?? event
+		const compiled = compileEventResults(fresh)
 
-		return Response.json({ ok: true, event, compiled })
+		return Response.json({ ok: true, event: withDefinitionVersion(fresh), compiled })
 	} catch (error) {
+		if (error instanceof EventConflictError) {
+			return Response.json({ error: error.message }, { status: 409 })
+		}
 		const message = error instanceof Error ? error.message : 'Unable to update judge assignments.'
 		const status = message.toLowerCase().includes('not found') ? 404 : 400
 		return Response.json({ error: message }, { status })

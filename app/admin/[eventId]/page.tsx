@@ -6,6 +6,7 @@ import { isEditorRequested, parseAdminTabParam } from '@/lib/admin/tabs'
 import { redactJudgeSecrets } from '@/lib/judge-redaction'
 import { compileEventResults } from '@/lib/scoring'
 import { getEventById } from '@/lib/storage'
+import { withDefinitionVersion } from '@/lib/event-version'
 import { UPDATE_AUTH_COOKIE_NAME, verifyUpdateAuthCookieValue } from '@/lib/update-auth'
 import { buildAdminWsToken } from '@/lib/ws-auth'
 
@@ -28,7 +29,9 @@ export default async function AdminEventPage({ params, searchParams }: { params:
 	}
 
 	// S5: a browser without the update password gets no judge link token or email.
-	const event = unlocked ? storedEvent : redactJudgeSecrets(storedEvent)
+	// D28: the version is of the whole event, judge links included, before any redaction.
+	const versioned = withDefinitionVersion(storedEvent)
+	const event = unlocked ? versioned : redactJudgeSecrets(versioned)
 
 	const compiled = compileEventResults(event)
 	const requestHeaders = await headers()

@@ -11,6 +11,7 @@ import { normalizeRubricLegend } from '@/lib/rubric-legend'
 import { memberIndexFromLabel, shouldExpandIndividualPresentation, splitMemberRowName as splitMemberCriterionName } from '@/lib/member-rows'
 import { assertTestModeDatabase } from '@/lib/test-mode-guard'
 import { withTxRetry } from '@/lib/db-tx-retry'
+import { eventDefinitionVersion } from '@/lib/event-version'
 import { applySchema, EVENTSCORER_SCHEMA_VERSION, TABLE_EVENTS, TABLE_CONTESTANTS, TABLE_CONTESTANT_PARTICIPANTS, TABLE_JUDGES, TABLE_CRITERIA, TABLE_SUBCRITERIA, TABLE_PRESENTATION_SLOTS, TABLE_PRESENTATION_SLOT_JUDGES, TABLE_SUBMISSIONS, TABLE_SUBMISSION_SAVED_CONTESTANTS, TABLE_SUBMISSION_SCORES, TABLE_SUBMISSION_CONTESTANT_DETAILS } from '@/lib/schema-sql'
 import type {
 	AdminEventEditorInput,
@@ -2870,11 +2871,24 @@ export async function updateContestantProgramTags(eventId: string, rawAssignment
 	}
 }
 
-export async function updateEventDefinition(eventId: string, rawInput: unknown): Promise<EventScorer> {
-	return withTxRetry(() => updateEventDefinitionOnce(eventId, rawInput))
+/** D28 (Stage 4): an editor save made from an older copy of the event; the route answers 409 with this message. */
+export class EventConflictError extends Error {
+	constructor() {
+		super('This event was changed in another tab or on another PC since you opened it. Your changes were not saved. Reload to see the current event, then make your changes again.')
+		this.name = 'EventConflictError'
+	}
 }
 
-async function updateEventDefinitionOnce(eventId: string, rawInput: unknown): Promise<EventScorer> {
+/**
+ * Saves the event editor's (or Update Rating Sheet's) whole event. `baseVersion` is the definition version the page
+ * made it from (D28): checked under the event lock, a different one is an EventConflictError. Without it (an older
+ * page) the save goes through as before.
+ */
+export async function updateEventDefinition(eventId: string, rawInput: unknown, options: { baseVersion?: string } = {}): Promise<EventScorer> {
+	return withTxRetry(() => updateEventDefinitionOnce(eventId, rawInput, options.baseVersion))
+}
+
+async function updateEventDefinitionOnce(eventId: string, rawInput: unknown, baseVersion: string | undefined): Promise<EventScorer> {
 	const pool = await getPool()
 	const connection = await pool.getConnection()
 
@@ -2885,6 +2899,9 @@ async function updateEventDefinitionOnce(eventId: string, rawInput: unknown): Pr
 		const existingEvent = await loadEventById(connection, eventId)
 		if (!existingEvent) {
 			throw new Error('Event not found.')
+		}
+		if (baseVersion !== undefined && eventDefinitionVersion(existingEvent) !== baseVersion) {
+			throw new EventConflictError()
 		}
 
 		const normalizedEvent = normalizeEventEditorInput(existingEvent, rawInput)

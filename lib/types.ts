@@ -211,6 +211,8 @@ export interface EventScorer {
 	criteria: EventCriterion[]
 	presentationSlots?: EventPresentationSlot[]
 	submissions: JudgeSubmission[]
+	/** D28 (Stage 4): the version of the definition (lib/event-version.ts), on events the admin routes return. */
+	definitionVersion?: string
 }
 
 export interface EventSummary {
