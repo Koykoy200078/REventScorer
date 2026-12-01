@@ -16,11 +16,18 @@ export interface ScoreAboveNewMaximum {
  */
 export function scoresAboveNewMaximum(event: EventScorer, editor: AdminEventEditorInput): ScoreAboveNewMaximum[] {
 	const newParts = new Map<string, { name: string; maxScore: number }>()
+	// Stage 4 review: the editor sends member rows 2..N without ids (D39 keeps their ids by name), so a part sent without
+	// an id is matched by its name.
+	const nameKey = (name: string) => name.trim().replace(/\s+/g, ' ').toLowerCase()
+	const newPartsByName = new Map<string, { name: string; maxScore: number }>()
 	for (const criterion of editor.criteria) {
 		for (const subCriterion of criterion.subCriteria) {
-			if (typeof subCriterion.id === 'string' && subCriterion.id) newParts.set(subCriterion.id, { name: subCriterion.name, maxScore: Number(subCriterion.maxScore) })
+			const part = { name: subCriterion.name, maxScore: Number(subCriterion.maxScore) }
+			if (typeof subCriterion.id === 'string' && subCriterion.id) newParts.set(subCriterion.id, part)
+			else newPartsByName.set(nameKey(subCriterion.name), part)
 		}
 	}
+	const storedNames = new Map(event.criteria.flatMap((criterion) => criterion.subCriteria.map((subCriterion) => [subCriterion.id, subCriterion.name] as const)))
 	const keptJudges = new Map(editor.judges.filter((judge) => judge.id).map((judge) => [String(judge.id), judge.name]))
 	const keptContestants = new Map(editor.contestants.filter((contestant) => contestant.id).map((contestant) => [String(contestant.id), contestant.name]))
 	const partOrder = event.criteria.flatMap((criterion) => criterion.subCriteria.map((subCriterion) => subCriterion.id))
@@ -35,7 +42,7 @@ export function scoresAboveNewMaximum(event: EventScorer, editor: AdminEventEdit
 			const row = submission.scores[contestant.id]
 			if (contestantName === undefined || !row) continue
 			for (const partId of partOrder) {
-				const part = newParts.get(partId)
+				const part = newParts.get(partId) ?? newPartsByName.get(nameKey(storedNames.get(partId) ?? ''))
 				const score = Number(row[partId])
 				if (!part || !Number.isFinite(part.maxScore) || !Number.isFinite(score) || score <= part.maxScore) continue
 				found.push({ judgeName, contestantName, partName: part.name, score, newMax: part.maxScore })
