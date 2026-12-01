@@ -12,6 +12,7 @@ import { memberIndexFromLabel, shouldExpandIndividualPresentation, splitMemberRo
 import { assertTestModeDatabase } from '@/lib/test-mode-guard'
 import { withTxRetry } from '@/lib/db-tx-retry'
 import { eventDefinitionVersion } from '@/lib/event-version'
+import { shouldImportLegacyJson } from '@/lib/legacy-json'
 import { applySchema, EVENTSCORER_SCHEMA_VERSION, TABLE_EVENTS, TABLE_CONTESTANTS, TABLE_CONTESTANT_PARTICIPANTS, TABLE_JUDGES, TABLE_CRITERIA, TABLE_SUBCRITERIA, TABLE_PRESENTATION_SLOTS, TABLE_PRESENTATION_SLOT_JUDGES, TABLE_SUBMISSIONS, TABLE_SUBMISSION_SAVED_CONTESTANTS, TABLE_SUBMISSION_SCORES, TABLE_SUBMISSION_CONTESTANT_DETAILS } from '@/lib/schema-sql'
 import type {
 	AdminEventEditorInput,
@@ -1945,7 +1946,8 @@ function normalizeLegacyEventForImport(rawEvent: unknown): EventScorer | null {
 }
 
 async function migrateLegacyJsonIfNeeded(pool: Pool): Promise<void> {
-	if (process.env.EVENTSCORER_SKIP_JSON_MIGRATION === '1') {
+	// D12 (Stage 4): only when asked (EVENTSCORER_IMPORT_JSON=1), never by itself.
+	if (!shouldImportLegacyJson(process.env)) {
 		return
 	}
 
