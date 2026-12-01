@@ -97,8 +97,23 @@ export async function POST(request: Request) {
 			await importDump({ ...config, filePath: tempFilePath })
 		} catch (importError) {
 			console.error('Database import failed:', importError)
+			// D24 (Stage 4): what the dump did before it stopped has already committed (table drops and creates commit at
+			// once), so the database is put back from the backup taken a moment ago. Tables the file created and the backup
+			// does not have stay; EventScorer does not read them.
+			let restored = false
+			try {
+				await importDump({ ...config, filePath: path.join(backupDir(), backupFile) })
+				restored = true
+			} catch (restoreError) {
+				console.error('Putting the backup back after a failed import failed:', restoreError)
+			}
 			await restoreSchema()
-			return NextResponse.json({ error: 'Database import failed. Check the SQL syntax.', backupFile }, { status: 500 })
+			return NextResponse.json(
+				restored
+					? { error: `The import failed, so the database was put back from the backup ${backupFile}. Check the SQL syntax.`, backupFile, restored: true }
+					: { error: `The import failed, and putting the database back from ${backupFile} failed too. Import that backup file to restore the data.`, backupFile, restored: false },
+				{ status: 500 },
+			)
 		}
 		if (!(await restoreSchema())) {
 			return NextResponse.json({ error: 'The import finished, but EventScorer could not update the database tables. Restart EventScorer.', backupFile }, { status: 500 })
