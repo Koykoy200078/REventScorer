@@ -2742,12 +2742,29 @@ export async function deleteEventById(eventId: string): Promise<void> {
 	}
 }
 
+/**
+ * D8 (Stage 4): an event write's first statement. It waits for judge saves in flight (they hold the event row FOR
+ * SHARE) and for other event writes; REPEATABLE READ takes its snapshot at the first plain read after it, so every
+ * read of the write sees what they committed.
+ */
+async function lockEventForWrite(connection: PoolConnection, eventId: string): Promise<void> {
+	const rows = await selectRows<RowDataPacket>(connection, `SELECT id FROM ${TABLE_EVENTS} WHERE id = ? FOR UPDATE`, [eventId])
+	if (rows.length === 0) {
+		throw new Error('Event not found.')
+	}
+}
+
 export async function updateContestantJudgeAssignments(eventId: string, contestantId: string, rawJudgeIds: unknown): Promise<EventScorer> {
+	return withTxRetry(() => updateContestantJudgeAssignmentsOnce(eventId, contestantId, rawJudgeIds))
+}
+
+async function updateContestantJudgeAssignmentsOnce(eventId: string, contestantId: string, rawJudgeIds: unknown): Promise<EventScorer> {
 	const pool = await getPool()
 	const connection = await pool.getConnection()
 
 	try {
 		await connection.beginTransaction()
+		await lockEventForWrite(connection, eventId)
 
 		const event = await loadEventById(connection, eventId)
 		if (!event) {
@@ -2854,11 +2871,16 @@ export async function updateContestantProgramTags(eventId: string, rawAssignment
 }
 
 export async function updateEventDefinition(eventId: string, rawInput: unknown): Promise<EventScorer> {
+	return withTxRetry(() => updateEventDefinitionOnce(eventId, rawInput))
+}
+
+async function updateEventDefinitionOnce(eventId: string, rawInput: unknown): Promise<EventScorer> {
 	const pool = await getPool()
 	const connection = await pool.getConnection()
 
 	try {
 		await connection.beginTransaction()
+		await lockEventForWrite(connection, eventId)
 
 		const existingEvent = await loadEventById(connection, eventId)
 		if (!existingEvent) {
