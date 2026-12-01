@@ -288,9 +288,6 @@ export function RatingSheet() {
 					}
 					if (ev.contestants && ev.contestants.length > 0) {
 						setEntries(ev.contestants.map((c: any) => {
-							const compiledData = data.compiled?.rankings?.find((r: any) => r.contestantId === c.id)
-							const fallbackStrand = compiledData?.directDetails?.strand || ''
-							const fallbackRemark = compiledData?.directDetails?.remark || ''
 
 							return {
 								id: c.id || localId(),
@@ -298,8 +295,10 @@ export function RatingSheet() {
 								// D42 (owner 2026-11-26): the master NOAT counts for every judge, so a blank master stays blank here
 								// (it was filled with the judges' average, which an unchanged Update then saved as the master); 0 is a master.
 								noatScore: typeof c.noatScore === 'number' && Number.isFinite(c.noatScore) ? String(c.noatScore) : '',
-								academicTrack: c.academicTrack || fallbackStrand,
-								laptopAvailable: c.laptopAvailable || fallbackRemark,
+								// D31 (Stage 4): the master fields only. A judge's strand or remark is theirs; shown here, an unchanged Update
+								// saved it as the master track and laptop note, which pre-fill every judge's page.
+								academicTrack: c.academicTrack || '',
+								laptopAvailable: c.laptopAvailable || '',
 								programTag: c.programTag || null,
 							}
 						}))
