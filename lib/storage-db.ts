@@ -461,12 +461,14 @@ function normalizeContestants(contestants: CreateEventInput['contestants']): Eve
 				noatScore: normalizeNoatScore(contestant.noatScore),
 				academicTrack: typeof contestant.academicTrack === 'string' && contestant.academicTrack.trim().length > 0 ? contestant.academicTrack.trim() : undefined,
 				laptopAvailable: typeof contestant.laptopAvailable === 'string' && contestant.laptopAvailable.trim().length > 0 ? contestant.laptopAvailable.trim() : undefined,
+				// D18 (Stage 4): a section given on create is kept.
+				section: typeof contestant.section === 'string' && contestant.section.trim().length > 0 ? compactWhitespace(contestant.section) : undefined,
 			}
 		})
 		.filter((contestant) => contestant.name.length > 0)
 
 	const seen = new Set<string>()
-	const unique = [] as Array<{ name: string; entryType: ContestantEntryType; participants: string[]; programTag: EventProgramTag | null; noatScore: number | null; academicTrack?: string; laptopAvailable?: string }>
+	const unique = [] as Array<{ name: string; entryType: ContestantEntryType; participants: string[]; programTag: EventProgramTag | null; noatScore: number | null; academicTrack?: string; laptopAvailable?: string; section?: string }>
 
 	for (const contestant of cleaned) {
 		const key = `${contestant.entryType}|${contestant.programTag ?? 'none'}|${contestant.name.toLowerCase()}`
@@ -491,6 +493,7 @@ function normalizeContestants(contestants: CreateEventInput['contestants']): Eve
 		noatScore: contestant.noatScore ?? undefined,
 		academicTrack: contestant.academicTrack,
 		laptopAvailable: contestant.laptopAvailable,
+		section: contestant.section,
 	}))
 }
 
@@ -692,7 +695,9 @@ function buildEvent(input: CreateEventInput): EventScorer {
 	}
 }
 
-function normalizeContestantsForAdminEditor(rawContestants: AdminEventEditorInput['contestants'], replacedIds?: Map<string, string>): EventContestant[] {
+// D18 (Stage 4): neither the admin editor nor the rating sheet has a section field, so a contestant the payload sends
+// without one keeps its stored section (by id, as D7 keeps emails); a section the payload sends is taken.
+function normalizeContestantsForAdminEditor(rawContestants: AdminEventEditorInput['contestants'], replacedIds?: Map<string, string>, storedSections: ReadonlyMap<string, string> = new Map()): EventContestant[] {
 	if (!Array.isArray(rawContestants)) {
 		throw new Error('Contestants payload must be an array.')
 	}
@@ -731,6 +736,7 @@ function normalizeContestantsForAdminEditor(rawContestants: AdminEventEditorInpu
 			noatScore: noatScore ?? undefined,
 			academicTrack: typeof rawContestant.academicTrack === 'string' && rawContestant.academicTrack.trim().length > 0 ? rawContestant.academicTrack.trim() : undefined,
 			laptopAvailable: typeof rawContestant.laptopAvailable === 'string' && rawContestant.laptopAvailable.trim().length > 0 ? rawContestant.laptopAvailable.trim() : undefined,
+			section: (typeof rawContestant.section === 'string' && rawContestant.section.trim().length > 0 ? compactWhitespace(rawContestant.section) : undefined) ?? storedSections.get(String(rawContestant.id ?? '')),
 		})
 	}
 
@@ -1028,7 +1034,7 @@ function normalizeEventEditorInput(previousEvent: EventScorer, rawInput: unknown
 	const showRubricLegend = typeof source.showRubricLegend === 'boolean' ? source.showRubricLegend : previousEvent.showRubricLegend !== false
 	// Over-long ids the page made for new contestants and judges, and the UUIDs that replace them (B46).
 	const replacedIds = new Map<string, string>()
-	const contestants = normalizeContestantsForAdminEditor(source.contestants ?? [], replacedIds)
+	const contestants = normalizeContestantsForAdminEditor(source.contestants ?? [], replacedIds, new Map(previousEvent.contestants.filter((contestant) => contestant.section).map((contestant) => [contestant.id, String(contestant.section)])))
 	const judges = normalizeJudgesForAdminEditor(source.judges ?? [], previousEvent.judges, replacedIds)
 	const criteria = normalizeCriteriaForAdminEditor(source.criteria ?? [], contestants, previousEvent.criteria)
 	const presentationSlots = normalizePresentationSlotsForAdminEditor(source.presentationSlots, contestants, judges, replacedIds)
