@@ -1,39 +1,17 @@
 import { NextResponse } from 'next/server'
 import { authorizeAdminRequest } from '@/lib/update-auth'
-import { assertTestModeDatabase } from '@/lib/test-mode-guard'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { refuseUnlessOwnOrigin } from '@/lib/origin-guard'
 import { reapplySchema } from '@/lib/storage-db'
-import { backupDatabase, findOtherDatabase, importDump } from '@/lib/db-backup'
-
-function getDbConfig() {
-	const host = (process.env.EVENTSCORER_DB_HOST ?? process.env.MYSQL_HOST ?? process.env.DB_HOST ?? '127.0.0.1').trim()
-	const portStr = process.env.EVENTSCORER_DB_PORT ?? process.env.MYSQL_PORT ?? process.env.DB_PORT
-	const port = portStr ? parseInt(portStr, 10) : 3306
-	const user = (process.env.EVENTSCORER_DB_USER ?? process.env.MYSQL_USER ?? process.env.DB_USER ?? '').trim()
-	const password = process.env.EVENTSCORER_DB_PASSWORD ?? process.env.MYSQL_PASSWORD ?? process.env.DB_PASSWORD ?? ''
-	let database = (process.env.EVENTSCORER_DB_NAME ?? process.env.MYSQL_DATABASE ?? process.env.DB_NAME ?? '').trim()
-
-	// Normalize database name similar to storage-db.ts
-	database = database.replace(/[^a-zA-Z0-9_$]/g, '')
-	assertTestModeDatabase(database)
-
-	return { host, port, user, password, database }
-}
+import { backupDatabase, backupDir, eventScorerDbConfig, findOtherDatabase, importDump } from '@/lib/db-backup'
 
 // S13: the largest upload Import DB reads, in MB (EVENTSCORER_IMPORT_MAX_MB, default 50).
 function importLimitMb(): number {
 	const mb = Number(process.env.EVENTSCORER_IMPORT_MAX_MB)
 	return Number.isFinite(mb) && mb > 0 ? mb : 50
-}
-
-// S13: where the backup before each import goes (EVENTSCORER_BACKUP_DIR, default data/backups, git-ignored).
-function backupDir(): string {
-	const dir = (process.env.EVENTSCORER_BACKUP_DIR ?? '').trim()
-	return dir || path.join(process.cwd(), 'data', 'backups')
 }
 
 export async function POST(request: Request) {
@@ -67,7 +45,7 @@ export async function POST(request: Request) {
 			return NextResponse.json({ error: 'Invalid or missing .sql file.' }, { status: 400 })
 		}
 
-		const config = getDbConfig()
+		const config = eventScorerDbConfig()
 		if (!config.database) {
 			return NextResponse.json({ error: 'Database name is not configured.' }, { status: 500 })
 		}

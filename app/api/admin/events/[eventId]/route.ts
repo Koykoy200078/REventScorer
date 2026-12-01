@@ -6,6 +6,7 @@ import { withDefinitionVersion } from '@/lib/event-version'
 import { redactJudgeSecrets } from '@/lib/judge-redaction'
 import { isUnlockedRequest, UPDATE_AUTH_COOKIE_NAME, verifyUpdateAuthCookieValue } from '@/lib/update-auth'
 import { refuseUnlessOwnOrigin } from '@/lib/origin-guard'
+import { backupDatabase, backupDir, eventScorerDbConfig } from '@/lib/db-backup'
 
 export const dynamic = 'force-dynamic'
 
@@ -111,8 +112,22 @@ export async function DELETE(request: Request, context: { params: Promise<{ even
 			return Response.json({ error: 'Type DELETE to confirm removal.' }, { status: 400 })
 		}
 
+		if (!(await getEventById(eventId))) {
+			return Response.json({ error: 'Event not found.' }, { status: 404 })
+		}
+
+		// D25 (Stage 4): a delete removes the event's submissions for good, so the database is backed up first; if that
+		// fails, nothing is deleted.
+		let backupFile: string
+		try {
+			backupFile = await backupDatabase({ ...eventScorerDbConfig(), dir: backupDir(), prefix: 'pre-delete' })
+		} catch (error) {
+			console.error('Backup before delete failed:', error instanceof Error ? error.message : 'unknown error')
+			return Response.json({ error: 'The backup before the delete failed, so nothing was deleted.' }, { status: 500 })
+		}
+
 		await deleteEventById(eventId)
-		return Response.json({ ok: true })
+		return Response.json({ ok: true, backupFile })
 	} catch (error) {
 		const message = error instanceof Error ? error.message : 'Unable to delete event.'
 		const status = message.toLowerCase().includes('not found') ? 404 : 400

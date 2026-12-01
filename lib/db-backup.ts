@@ -12,6 +12,8 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import * as readline from 'node:readline'
 
+import { assertTestModeDatabase } from '@/lib/test-mode-guard'
+
 export type DbConnection = { host: string; port: number; user: string; password: string; database: string }
 
 // A dump line that creates, drops or switches databases, optionally inside a versioned comment (/*!40000 USE x */).
@@ -25,6 +27,28 @@ const QUALIFIED_HEAD =
 	/^\s*(?:\/\*!\d*\s*)?(?:(?:INSERT|REPLACE)(?:\s+IGNORE)?\s+INTO|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ALTER\s+TABLE|DROP\s+TABLE(?:\s+IF\s+EXISTS)?|LOCK\s+TABLES|DELETE\s+FROM|UPDATE|TRUNCATE(?:\s+TABLE)?)\s+(?:`([^`]+)`|([A-Za-z0-9_$]+))\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_$]+)/i
 
 const KEEP_BACKUPS = 20
+
+/** What a backup is taken before: an import (S13) or an event delete (D25). Each keeps its own newest 20. */
+export type BackupPrefix = 'pre-import' | 'pre-delete'
+
+/** EventScorer's database, from the server's .env (the test stack refuses a name not ending in _test). */
+export function eventScorerDbConfig(): DbConnection {
+	const host = (process.env.EVENTSCORER_DB_HOST ?? process.env.MYSQL_HOST ?? process.env.DB_HOST ?? '127.0.0.1').trim()
+	const portStr = process.env.EVENTSCORER_DB_PORT ?? process.env.MYSQL_PORT ?? process.env.DB_PORT
+	const port = portStr ? parseInt(portStr, 10) : 3306
+	const user = (process.env.EVENTSCORER_DB_USER ?? process.env.MYSQL_USER ?? process.env.DB_USER ?? '').trim()
+	const password = process.env.EVENTSCORER_DB_PASSWORD ?? process.env.MYSQL_PASSWORD ?? process.env.DB_PASSWORD ?? ''
+	// Normalized as storage-db.ts does.
+	const database = (process.env.EVENTSCORER_DB_NAME ?? process.env.MYSQL_DATABASE ?? process.env.DB_NAME ?? '').trim().replace(/[^a-zA-Z0-9_$]/g, '')
+	assertTestModeDatabase(database)
+	return { host, port, user, password, database }
+}
+
+/** Where backups go (EVENTSCORER_BACKUP_DIR, default data/backups, git-ignored). */
+export function backupDir(): string {
+	const dir = (process.env.EVENTSCORER_BACKUP_DIR ?? '').trim()
+	return dir || path.join(process.cwd(), 'data', 'backups')
+}
 
 /** The line, or null for a line that creates, drops or switches databases or sets server-wide state. */
 export function filterDumpLine(line: string): string | null {
@@ -76,14 +100,15 @@ function run(command: string, args: string[], password: string, stdin?: (child: 
 }
 
 /**
- * Backs up `database` with mysqldump into `dir` as pre-import-YYYYMMDD-HHMMSS.sql (one database, no CREATE DATABASE
- * or USE, utf8mb4) and keeps the newest 20 such files. Returns the file name.
+ * Backs up `database` with mysqldump into `dir` as <prefix>-YYYYMMDD-HHMMSS.sql (pre-import by default; one
+ * database, no CREATE DATABASE or USE, utf8mb4) and keeps the newest 20 files of that prefix. Returns the file name.
  */
-export async function backupDatabase(connection: DbConnection & { dir: string; now?: Date }): Promise<string> {
+export async function backupDatabase(connection: DbConnection & { dir: string; now?: Date; prefix?: BackupPrefix }): Promise<string> {
+	const prefix = connection.prefix ?? 'pre-import'
 	await fs.mkdir(connection.dir, { recursive: true })
-	let name = `pre-import-${stamp(connection.now ?? new Date())}.sql`
+	let name = `${prefix}-${stamp(connection.now ?? new Date())}.sql`
 	for (let n = 1; await fs.stat(path.join(connection.dir, name)).then(() => true, () => false); n += 1) {
-		name = `pre-import-${stamp(new Date((connection.now ?? new Date()).getTime() + n * 1000))}.sql`
+		name = `${prefix}-${stamp(new Date((connection.now ?? new Date()).getTime() + n * 1000))}.sql`
 	}
 	const file = path.join(connection.dir, name)
 	await run(
@@ -91,7 +116,7 @@ export async function backupDatabase(connection: DbConnection & { dir: string; n
 		['-h', connection.host, '-P', String(connection.port), '-u', connection.user, '--single-transaction', '--no-tablespaces', '--routines', '--set-gtid-purged=OFF', '--default-character-set=utf8mb4', `--result-file=${file}`, connection.database],
 		connection.password,
 	)
-	const old = (await fs.readdir(connection.dir)).filter((entry) => /^pre-import-\d{8}-\d{6}\.sql$/.test(entry)).sort().reverse().slice(KEEP_BACKUPS)
+	const old = (await fs.readdir(connection.dir)).filter((entry) => new RegExp(`^${prefix}-\\d{8}-\\d{6}\\.sql$`).test(entry)).sort().reverse().slice(KEEP_BACKUPS)
 	await Promise.all(old.map((entry) => fs.unlink(path.join(connection.dir, entry)).catch(() => {})))
 	return name
 }

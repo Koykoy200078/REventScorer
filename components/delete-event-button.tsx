@@ -22,6 +22,8 @@ export default function DeleteEventButton({ eventId, eventTitle, className }: De
 	const [deletePhrase, setDeletePhrase] = useState('')
 	const [error, setError] = useState('')
 	const [isSubmitting, setIsSubmitting] = useState(false)
+	// D25 (Stage 4): the backup taken before the delete, shown until the dialog is closed.
+	const [deletedBackup, setDeletedBackup] = useState<string | null>(null)
 
 	const hasValidDeletePhrase = deletePhrase.trim() === 'DELETE'
 
@@ -29,6 +31,7 @@ export default function DeleteEventButton({ eventId, eventTitle, className }: De
 		setPassword('')
 		setDeletePhrase('')
 		setError('')
+		setDeletedBackup(null)
 		setIsOpen(true)
 	}
 
@@ -41,6 +44,10 @@ export default function DeleteEventButton({ eventId, eventTitle, className }: De
 		setPassword('')
 		setDeletePhrase('')
 		setError('')
+		if (deletedBackup !== null) {
+			setDeletedBackup(null)
+			router.refresh()
+		}
 	}
 
 	const handleDelete = async (event: FormEvent<HTMLFormElement>) => {
@@ -88,10 +95,11 @@ export default function DeleteEventButton({ eventId, eventTitle, className }: De
 				return
 			}
 
-			setIsOpen(false)
+			const deleteBody = (await deleteResponse.json().catch(() => null)) as { backupFile?: string } | null
 			setPassword('')
 			setDeletePhrase('')
-			router.refresh()
+			// The dialog stays open with the backup's name; Close refreshes the list.
+			setDeletedBackup(deleteBody?.backupFile ?? '')
 		} catch {
 			setError('Unable to delete this event. Try again.')
 		} finally {
@@ -111,8 +119,20 @@ export default function DeleteEventButton({ eventId, eventTitle, className }: De
 							Delete Event
 						</h3>
 						<p id={descriptionId} className={cx(DIALOG_TEXT, 'mt-1')}>
-							Delete {eventTitle}. This removes all related contestants, judges, submissions, scores, and links.
+							Delete {eventTitle}. This removes all related contestants, judges, submissions, scores, and links. A backup of the database is saved first.
 						</p>
+						{deletedBackup !== null ? (
+							<div className='mt-4 space-y-3'>
+								<p data-testid='delete-backup' role='status' className={DIALOG_TEXT}>
+									{deletedBackup ? `Deleted. A backup of the database was saved first as ${deletedBackup}.` : 'Deleted. A backup of the database was saved first.'}
+								</p>
+								<div className='flex justify-end pt-2'>
+									<button type='button' onClick={closeModal} className={buttonClassName('admin-tonal')}>
+										Close
+									</button>
+								</div>
+							</div>
+						) : (
 						<form className='mt-4 space-y-3' onSubmit={handleDelete}>
 							<div>
 								<label htmlFor={`${titleId}-password`} className={EYEBROW}>
@@ -162,6 +182,7 @@ export default function DeleteEventButton({ eventId, eventTitle, className }: De
 								</button>
 							</div>
 						</form>
+						)}
 					</div>
 				</div>
 			) : null}
