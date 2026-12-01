@@ -37,6 +37,8 @@ import { ADMIN_SAVE_AUTO_SYNC_INTERVAL_MS, AdminSaveError, type AdminSaveRequest
 import { entryStatus, judgeProgress } from '@/lib/admin/status'
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
 import { shouldKeepQueued } from '@/lib/save-retry'
+import { scoresAboveNewMaximum, type ScoreAboveNewMaximum } from '@/lib/admin/lowered-max'
+import { LoweredMaximumList } from '@/components/admin/lowered-max-list'
 import type { AdminEventEditorInput, AdminScoreRealtimeUpdate, EventCompiledResults, EventScorer } from '@/lib/types'
 import { exportAsExcel, exportSectionAnalyticsAsExcel } from './export-excel'
 
@@ -920,6 +922,16 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 		const removals = scoresDroppedByEditorSave(event, compiled.judgeBreakdown, prepareEventEditorPayloadForSubmit(eventEditorDraft, event))
 		if (removals.length > 0) {
 			setEditorRemovals(removals)
+			return
+		}
+		confirmLoweredMaximaThenSave()
+	}
+	// D9 (Stage 4): after the removals, the saved scores a lowered maximum would cap are shown and the admin asked.
+	const [editorLowered, setEditorLowered] = useState<ScoreAboveNewMaximum[] | null>(null)
+	const confirmLoweredMaximaThenSave = () => {
+		const lowered = scoresAboveNewMaximum(event, prepareEventEditorPayloadForSubmit(eventEditorDraft, event))
+		if (lowered.length > 0) {
+			setEditorLowered(lowered)
 			return
 		}
 		void saveEventEditor()
@@ -2167,7 +2179,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 								data-testid='editor-removal-accept'
 								onClick={() => {
 									setEditorRemovals(null)
-									void saveEventEditor()
+									confirmLoweredMaximaThenSave()
 								}}
 							>
 								Save and drop these scores
@@ -2182,6 +2194,33 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 							</li>
 						))}
 					</ul>
+				</Dialog>
+				<Dialog
+					open={editorLowered !== null}
+					onClose={() => setEditorLowered(null)}
+					data-testid='editor-lowered-confirm'
+					eyebrow='Scores above the new maximum'
+					title='Save with scores above the new maximum?'
+					className='max-w-md'
+					actions={
+						<>
+							<Button variant='admin-tonal' data-testid='editor-lowered-cancel' onClick={() => setEditorLowered(null)}>
+								Go back
+							</Button>
+							<Button
+								variant='admin-confirm'
+								data-testid='editor-lowered-accept'
+								onClick={() => {
+									setEditorLowered(null)
+									void saveEventEditor()
+								}}
+							>
+								Save anyway
+							</Button>
+						</>
+					}
+				>
+					<LoweredMaximumList items={editorLowered ?? []} />
 				</Dialog>
 				<BreakdownDialog
 					result={breakdownResult}

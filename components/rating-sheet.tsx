@@ -6,6 +6,8 @@ import { useSearchParams } from 'next/navigation'
 import { buildDirectRatingCriteriaFromConfig, DIRECT_RATING_TRACK_STRAND_OPTION_GROUPS, normalizeDirectRatingConfig, withLoadedSubCriterionIds } from '@/lib/direct-rating-config'
 import { DEFAULT_RUBRIC_LEGEND } from '@/lib/rubric-legend'
 import { scoresDroppedByEditorSave } from '@/lib/admin/judges'
+import { scoresAboveNewMaximum, type ScoreAboveNewMaximum } from '@/lib/admin/lowered-max'
+import { LoweredMaximumList } from '@/components/admin/lowered-max-list'
 import { afterRemovingEntry, assignmentFromSlots, planUpdate, rangeTextFor, type Assignment } from '@/lib/rating-sheet/assignments'
 import type { AdminEventEditorInput, ContestantInput, CreateEventResponse, DirectRatingConfig, EventScorer, JudgeBreakdown, JudgeInput, EventProgramTag } from '@/lib/types'
 import { buttonClassName } from '@/components/ui/button'
@@ -246,6 +248,9 @@ export function RatingSheet() {
 	const [ratingRemovals, setRatingRemovals] = useState<Array<{ judgeName: string; contestantName: string }> | null>(null)
 	// Review F5: the admin's answer to the question survives the password box (a 401 retry does not ask again).
 	const confirmedRemovalsRef = useRef(false)
+	// D9 (Stage 4): the saved scores an Update would put above a lowered maximum, asked about after the removals.
+	const [ratingLowered, setRatingLowered] = useState<ScoreAboveNewMaximum[] | null>(null)
+	const confirmedLoweredRef = useRef(false)
 
 	useEffect(() => {
 		if (!editEventId) return
@@ -566,7 +571,7 @@ export function RatingSheet() {
 		}
 	}
 
-	async function publishRatingSheet({ confirmedRemovals = false }: { confirmedRemovals?: boolean } = {}) {
+	async function publishRatingSheet({ confirmedRemovals = false, confirmedLowered = false }: { confirmedRemovals?: boolean; confirmedLowered?: boolean } = {}) {
 		setError(null)
 		if (editEventId && loadedLocked) {
 			setPasswordPurpose('load')
@@ -673,14 +678,22 @@ export function RatingSheet() {
 			
 			// D47: before an Update takes a judge off an applicant they scored, ask, as the admin editor does (B56). Review F5:
 			// with the judges' figures as they are now, so a judge who scored after the sheet was opened is named too.
-			if (editEventId && loadedEvent && !confirmedRemovals) {
+			if (editEventId && loadedEvent && (!confirmedRemovals || !confirmedLowered)) {
 				const current = (await fetch(`/api/eventscorer/admin/events/${editEventId}`)
 					.then((res) => (res.ok ? res.json() : null))
 					.catch(() => null)) as { event?: EventScorer; compiled?: { judgeBreakdown?: JudgeBreakdown[] } } | null
 				const figures = current?.event && current.compiled ? { event: current.event, judgeBreakdown: current.compiled.judgeBreakdown ?? [] } : loadedEvent
-				const removals = scoresDroppedByEditorSave(figures.event, figures.judgeBreakdown, payload as unknown as AdminEventEditorInput)
-				if (removals.length > 0) {
-					setRatingRemovals(removals)
+				if (!confirmedRemovals) {
+					const removals = scoresDroppedByEditorSave(figures.event, figures.judgeBreakdown, payload as unknown as AdminEventEditorInput)
+					if (removals.length > 0) {
+						setRatingRemovals(removals)
+						return
+					}
+				}
+				// D9: then the saved scores a lowered maximum would cap (judges who scored after the sheet was opened included).
+				const lowered = scoresAboveNewMaximum(figures.event, payload as unknown as AdminEventEditorInput)
+				if (lowered.length > 0) {
+					setRatingLowered(lowered)
 					return
 				}
 			}
@@ -772,7 +785,7 @@ export function RatingSheet() {
 			if (passwordPurpose === 'load') {
 				setLoadKey((key) => key + 1)
 			} else {
-				void publishRatingSheet({ confirmedRemovals: confirmedRemovalsRef.current })
+				void publishRatingSheet({ confirmedRemovals: confirmedRemovalsRef.current, confirmedLowered: confirmedLoweredRef.current })
 			}
 		} catch {
 			setUpdatePasswordError('Unable to verify password. Try again.')
@@ -1107,6 +1120,7 @@ export function RatingSheet() {
 						type='button'
 						onClick={() => {
 							confirmedRemovalsRef.current = false
+							confirmedLoweredRef.current = false
 							void publishRatingSheet()
 						}}
 						disabled={isSaving}
@@ -1224,6 +1238,36 @@ export function RatingSheet() {
 						</li>
 					))}
 				</ul>
+			</Dialog>
+			<Dialog
+				open={ratingLowered !== null}
+				onClose={() => setRatingLowered(null)}
+				data-testid='rating-lowered-confirm'
+				eyebrow='Scores above the new maximum'
+				title='Update with scores above the new maximum?'
+				className='max-w-md'
+				actions={
+					<>
+						<button type='button' data-testid='rating-lowered-cancel' onClick={() => setRatingLowered(null)} className={buttonClassName('admin-tonal')}>
+							Go back
+						</button>
+						<button
+							type='button'
+							data-testid='rating-lowered-accept'
+							onClick={() => {
+								setRatingLowered(null)
+								confirmedRemovalsRef.current = true
+								confirmedLoweredRef.current = true
+								void publishRatingSheet({ confirmedRemovals: true, confirmedLowered: true })
+							}}
+							className={buttonClassName('admin-confirm')}
+						>
+							Update anyway
+						</button>
+					</>
+				}
+			>
+				<LoweredMaximumList items={ratingLowered ?? []} />
 			</Dialog>
 			<LeaveGuard changed={formChanges.changed} />
 		</section>
