@@ -2,10 +2,13 @@
 // (Stage 5 Task 7 step 1).
 
 export function formatDate(iso: string): string {
+	const date = new Date(iso)
+	// B38 (Stage 4): a date that cannot be read shows as a dash instead of throwing while the page draws.
+	if (Number.isNaN(date.getTime())) return '—'
 	return new Intl.DateTimeFormat('en-US', {
 		dateStyle: 'medium',
 		timeStyle: 'short',
-	}).format(new Date(iso))
+	}).format(date)
 }
 
 export function formatScore(value: number): string {

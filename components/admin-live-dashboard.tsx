@@ -38,8 +38,9 @@ import { entryStatus, judgeProgress } from '@/lib/admin/status'
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
 import { shouldKeepQueued } from '@/lib/save-retry'
 import { scoresAboveNewMaximum, type ScoreAboveNewMaximum } from '@/lib/admin/lowered-max'
+import { parseScoreUpdate } from '@/lib/admin/score-update'
 import { LoweredMaximumList } from '@/components/admin/lowered-max-list'
-import type { AdminEventEditorInput, AdminScoreRealtimeUpdate, EventCompiledResults, EventScorer } from '@/lib/types'
+import type { AdminEventEditorInput, EventCompiledResults, EventScorer } from '@/lib/types'
 import { exportAsExcel, exportSectionAnalyticsAsExcel } from './export-excel'
 
 
@@ -942,6 +943,8 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 		let socket: WebSocket | null = null
 		let reconnectTimer: number | null = null
 		let isDisposed = false
+		// B40: set after the first open, so a later open is a reconnection.
+		let connectedBefore = false
 
 		const parsePort = (value: string | undefined, fallback: number) => {
 			const parsed = Number.parseInt(value || '', 10)
@@ -1023,20 +1026,24 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 
 						opened = true
 						setConnectionState('connected')
+						// B40 (Stage 4): on a reconnection, fetch what was missed while the socket was down.
+						if (connectedBefore) void refreshDashboard()
+						connectedBefore = true
 					}
 
 					currentSocket.onmessage = async (messageEvent) => {
 						try {
-							const decoded = JSON.parse(String(messageEvent.data)) as {
-								type?: string
-								data?: AdminScoreRealtimeUpdate
+							const decoded = JSON.parse(String(messageEvent.data)) as { type?: string; data?: unknown }
+							if (decoded.type !== 'score:update') {
+								return
 							}
-
-							if (decoded.type !== 'score:update' || !decoded.data) {
+							// B38 (Stage 4): only a well-formed update is used; a malformed one is ignored.
+							const update = parseScoreUpdate(decoded.data)
+							if (!update) {
 								return
 							}
 
-							setLastSignalAt(decoded.data.submittedAt ?? new Date().toISOString())
+							setLastSignalAt(update.submittedAt)
 							await refreshDashboard()
 						} catch {
 							// Ignore malformed websocket frames and keep session alive.
