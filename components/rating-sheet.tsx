@@ -695,7 +695,10 @@ export function RatingSheet() {
 				const current = (await fetch(`/api/eventscorer/admin/events/${editEventId}`)
 					.then((res) => (res.ok ? res.json() : null))
 					.catch(() => null)) as { event?: EventScorer; compiled?: { judgeBreakdown?: JudgeBreakdown[] } } | null
-				const figures = current?.event && current.compiled ? { event: current.event, judgeBreakdown: current.compiled.judgeBreakdown ?? [] } : loadedEvent
+				// Phase 6 review: without the latest figures a judge who scored after the sheet was opened would not be asked
+				// about, and their score could stop counting; the event version leaves submissions out, so nothing else stops it.
+				if (!current?.event || !current.compiled) throw new Error("The judges' latest scores could not be checked, so nothing was saved. Try again.")
+				const figures = { event: current.event, judgeBreakdown: current.compiled.judgeBreakdown ?? [] }
 				if (!confirmedRemovals) {
 					const removals = scoresDroppedByEditorSave(figures.event, figures.judgeBreakdown, payload as unknown as AdminEventEditorInput)
 					if (removals.length > 0) {
