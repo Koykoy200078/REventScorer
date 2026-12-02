@@ -39,6 +39,9 @@ export default function LeaveGuard({ changed }: { changed: boolean }) {
 	const [pendingHref, setPendingHref] = useState<string | 'back' | null>(null)
 	// Set once the person chose to leave, so the navigation that follows is not asked about again.
 	const leaving = useRef(false)
+	// Set while the guard entry is being taken off: history.back() lands later, so the entry is still on top if React
+	// runs the effect again before then (Strict Mode does in development), and a second back() would leave the page.
+	const takingOff = useRef(false)
 
 	useEffect(() => {
 		if (!changed) return
@@ -71,9 +74,13 @@ export default function LeaveGuard({ changed }: { changed: boolean }) {
 	// published it is taken off again.
 	useEffect(() => {
 		if (!changed) {
-			if (isGuardEntry()) window.history.back()
+			if (isGuardEntry() && !takingOff.current) {
+				takingOff.current = true
+				window.history.back()
+			}
 			return
 		}
+		takingOff.current = false
 		if (!isGuardEntry()) window.history.pushState({ [GUARD_ENTRY]: true }, '')
 		const onPopState = () => {
 			if (leaving.current || isGuardEntry()) return
