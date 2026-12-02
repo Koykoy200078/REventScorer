@@ -47,3 +47,25 @@ export function createFailureLimiter({ maxPerKey, maxGlobal, windowMs }: { maxPe
 
 	return { check, recordFailure, reset }
 }
+
+export type AttemptResult<T> = { kind: 'ok'; candidate: T } | { kind: 'wrong' } | { kind: 'limited'; retryAfterMs: number } | { kind: 'unreadable' }
+
+// S21: one password attempt. The candidate is read first; the check, the comparison and the record (or reset) then
+// run with no await between them, so a parallel burst is judged one by one: after maxPerKey failures the rest of the
+// burst is limited. A body that cannot be read is neither a guess nor a failure.
+export async function limitedAttempt<T>(limiter: FailureLimiter, key: string, readCandidate: () => Promise<T>, verify: (candidate: T) => boolean, now: () => number): Promise<AttemptResult<T>> {
+	let candidate: T
+	try {
+		candidate = await readCandidate()
+	} catch {
+		return { kind: 'unreadable' }
+	}
+	const verdict = limiter.check(key, now())
+	if (!verdict.allowed) return { kind: 'limited', retryAfterMs: verdict.retryAfterMs }
+	if (!verify(candidate)) {
+		limiter.recordFailure(key, now())
+		return { kind: 'wrong' }
+	}
+	limiter.reset(key)
+	return { kind: 'ok', candidate }
+}

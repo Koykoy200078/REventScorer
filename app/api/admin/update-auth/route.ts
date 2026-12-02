@@ -10,6 +10,7 @@ import {
 	verifyUpdatePassword,
 } from '@/lib/update-auth'
 import { refuseUnlessOwnOrigin } from '@/lib/origin-guard'
+import { limitedAttempt } from '@/lib/rate-limit'
 
 function shouldUseSecureCookie(request: Request): boolean {
 	const forcedSecure = (process.env.EVENTSCORER_COOKIE_SECURE ?? '').trim().toLowerCase()
@@ -42,24 +43,16 @@ export async function POST(request: Request): Promise<Response> {
 	// S7: an admin who has already unlocked is never limited; the cookie is renewed.
 	if (isUnlockedRequest(request)) return unlockedResponse(request)
 
-	const limiter = getAuthLimiter()
-	const key = limiterKeyFor(request)
-	const verdict = limiter.check(key, Date.now())
-	if (!verdict.allowed) return tooManyAttemptsResponse(verdict.retryAfterMs)
-
-	let body: { password?: unknown } = {}
-
-	try {
-		body = (await request.json()) as { password?: unknown }
-	} catch {
-		return NextResponse.json({ error: 'Invalid request body.' }, { status: 400 })
-	}
-
-	if (!verifyUpdatePassword(body?.password)) {
-		limiter.recordFailure(key, Date.now())
-		return NextResponse.json({ error: 'Invalid password.' }, { status: 401 })
-	}
-
-	limiter.reset(key)
+	// S21: the body is read before the limiter is asked, so a parallel burst cannot pass the check together.
+	const attempt = await limitedAttempt(
+		getAuthLimiter(),
+		limiterKeyFor(request),
+		async () => ((await request.json()) as { password?: unknown } | null)?.password,
+		verifyUpdatePassword,
+		Date.now,
+	)
+	if (attempt.kind === 'unreadable') return NextResponse.json({ error: 'Invalid request body.' }, { status: 400 })
+	if (attempt.kind === 'limited') return tooManyAttemptsResponse(attempt.retryAfterMs)
+	if (attempt.kind === 'wrong') return NextResponse.json({ error: 'Invalid password.' }, { status: 401 })
 	return unlockedResponse(request)
 }
