@@ -226,6 +226,8 @@ export function RatingSheet() {
 	const [publishedAt, setPublishedAt] = useState<string | null>(null)
 	const [copiedValue, setCopiedValue] = useState<string | null>(null)
 	const [isLoadingExisting, setIsLoadingExisting] = useState(false)
+	// D44: why the event did not load; the form is not shown then.
+	const [loadError, setLoadError] = useState<string | null>(null)
 	const [isPasswordModalOpen, setIsPasswordModalOpen] = useState(false)
 	const [updatePassword, setUpdatePassword] = useState('')
 	const [updatePasswordError, setUpdatePasswordError] = useState('')
@@ -256,15 +258,26 @@ export function RatingSheet() {
 		if (!editEventId) return
 		let mounted = true
 		setIsLoadingExisting(true)
+		setLoadError(null)
 
+		// D44: a failed load shows why, and no form: an empty form published over the event would replace its applicants
+		// and judges, with every score and judge link.
 		fetch(`/api/eventscorer/admin/events/${editEventId}`)
-			.then((res) => res.json())
+			.then(async (res) => {
+				const data = await res.json().catch(() => null)
+				if (!res.ok) throw new Error(typeof data?.error === 'string' && data.error ? data.error : `The server answered ${res.status}.`)
+				return data
+			})
 			.then((data: any) => {
 				if (!mounted) return
 				if (data && data.judgeLinksLocked === true) {
 					setLoadedLocked(true)
 					setPasswordPurpose('load')
 					setIsPasswordModalOpen(true)
+					return
+				}
+				if (!data || !data.event) {
+					setLoadError('The answer did not contain the rating sheet.')
 					return
 				}
 				if (data && data.event) {
@@ -307,6 +320,7 @@ export function RatingSheet() {
 			})
 			.catch((err) => {
 				console.error('Failed to load event data', err)
+				if (mounted) setLoadError(err instanceof TypeError ? 'The server could not be reached.' : err instanceof Error ? err.message : 'Loading failed.')
 			})
 			.finally(() => {
 				if (mounted) setIsLoadingExisting(false)
@@ -798,6 +812,21 @@ export function RatingSheet() {
 			<div className="flex items-center justify-center min-h-[40vh]">
 				<p className={LEDE}>Loading existing event data...</p>
 			</div>
+		)
+	}
+
+	// D44: no form for a sheet that did not load.
+	if (editEventId && loadError) {
+		return (
+			<section className='mx-auto w-full max-w-6xl px-4 pt-6 sm:px-8'>
+				<div className={PANEL} role='alert'>
+					<h1 className={H1}>This rating sheet could not be loaded</h1>
+					<p className={cx(LEDE, 'mt-3')}>{loadError} Nothing has been changed. Try again, or go back to the dashboard.</p>
+					<button type='button' onClick={() => setLoadKey((key) => key + 1)} className={cx(buttonClassName('admin-primary'), 'mt-4')}>
+						Try again
+					</button>
+				</div>
+			</section>
 		)
 	}
 
