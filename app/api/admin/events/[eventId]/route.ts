@@ -1,7 +1,7 @@
 import { cookies } from 'next/headers'
 
 import { compileEventResults } from '@/lib/scoring'
-import { deleteEventById, EventConflictError, getEventById, updateContestantJudgeAssignments, updateContestantProgramTags, updateEventDefinition } from '@/lib/storage'
+import { deleteEventById, EventConflictError, getEventById, isTransientSaveError, updateContestantJudgeAssignments, updateContestantProgramTags, updateEventDefinition } from '@/lib/storage'
 import { withDefinitionVersion } from '@/lib/event-version'
 import { redactJudgeSecrets } from '@/lib/judge-redaction'
 import { isUnlockedRequest, UPDATE_AUTH_COOKIE_NAME, verifyUpdateAuthCookieValue } from '@/lib/update-auth'
@@ -79,6 +79,12 @@ export async function PATCH(request: Request, context: { params: Promise<{ event
 	} catch (error) {
 		if (error instanceof EventConflictError) {
 			return Response.json({ error: error.message }, { status: 409 })
+		}
+		// B88 (Phase 6 batch 4): out of time, a lock or a lost database connection may pass: a 503, so the page keeps the
+		// save and sends it again. A refusal of the content keeps its 400 (the page shows it and queues nothing).
+		if (isTransientSaveError(error)) {
+			console.error('Admin event save failed:', error instanceof Error ? error.message : 'unknown error')
+			return Response.json({ error: 'The server could not save the changes just now.' }, { status: 503 })
 		}
 		const message = error instanceof Error ? error.message : 'Unable to update judge assignments.'
 		const status = message.toLowerCase().includes('not found') ? 404 : 400

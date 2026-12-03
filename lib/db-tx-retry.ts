@@ -25,3 +25,25 @@ export async function withTxRetry<T>(run: () => Promise<T>, { tries = 3, isRetry
 		}
 	}
 }
+
+/** B88 (Phase 6 batch 4): an event write that ran out of its time (`runEventWrite` in storage-db). */
+export class SaveBusyError extends Error {
+	constructor(message = 'The save ran out of time.') {
+		super(message)
+		this.name = 'SaveBusyError'
+	}
+}
+
+const CONNECTION_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'PROTOCOL_CONNECTION_LOST'])
+
+/**
+ * True for a failure of a save that may pass when it is sent again: out of time, a lock it could not get, a lost
+ * database connection. The admin route answers these 503 (the page keeps the save); anything else, such as a check
+ * that refused the content, keeps its 400.
+ */
+export function isTransientSaveError(error: unknown): boolean {
+	if (error instanceof SaveBusyError || isLockError(error)) return true
+	if (!error || typeof error !== 'object') return false
+	const { code } = error as { code?: unknown }
+	return typeof code === 'string' && CONNECTION_CODES.has(code)
+}

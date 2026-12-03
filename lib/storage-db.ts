@@ -10,7 +10,7 @@ import { deriveDirectRatingConfigFromCriteria, detectDirectRatingScoreFields, no
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
 import { memberIndexFromLabel, shouldExpandIndividualPresentation, splitMemberRowName as splitMemberCriterionName } from '@/lib/member-rows'
 import { assertTestModeDatabase } from '@/lib/test-mode-guard'
-import { withTxRetry } from '@/lib/db-tx-retry'
+import { SaveBusyError, withTxRetry } from '@/lib/db-tx-retry'
 import { eventDefinitionVersion } from '@/lib/event-version'
 import { shouldImportLegacyJson } from '@/lib/legacy-json'
 import { applySchema, EVENTSCORER_SCHEMA_VERSION, TABLE_EVENTS, TABLE_CONTESTANTS, TABLE_CONTESTANT_PARTICIPANTS, TABLE_JUDGES, TABLE_CRITERIA, TABLE_SUBCRITERIA, TABLE_PRESENTATION_SLOTS, TABLE_PRESENTATION_SLOT_JUDGES, TABLE_SUBMISSIONS, TABLE_SUBMISSION_SAVED_CONTESTANTS, TABLE_SUBMISSION_SCORES, TABLE_SUBMISSION_CONTESTANT_DETAILS } from '@/lib/schema-sql'
@@ -2777,6 +2777,44 @@ export async function deleteEventById(eventId: string): Promise<void> {
  * SHARE) and for other event writes; REPEATABLE READ takes its snapshot at the first plain read after it, so every
  * read of the write sees what they committed.
  */
+/** B88 (Phase 6 batch 4): an event write's time, as a judge save's (stage 3): the page's request is cut at 30 s on its
+ * way through and then queued and sent again, so the write gives up well before. */
+export const EVENT_WRITE_BUDGET_MS = 15_000
+
+/**
+ * Runs one event write (`work`, between BEGIN and COMMIT) as one transaction, run again on a deadlock or a lock wait
+ * timeout (D21). It has EVENT_WRITE_BUDGET_MS in all: each lock wait is cut at 5 s, no try starts after the budget,
+ * and a write that reaches its COMMIT later rolls back instead. Then it throws SaveBusyError (the route answers 503 and
+ * the page keeps the save), so a write the page gave up on never lands after the one it sends again.
+ */
+async function runEventWrite<T>(work: (connection: PoolConnection) => Promise<T>): Promise<T> {
+	const deadline = Date.now() + EVENT_WRITE_BUDGET_MS
+	const pool = await getPool()
+	return withTxRetry(async () => {
+		if (Date.now() >= deadline) throw new SaveBusyError()
+		const connection = await pool.getConnection()
+		let lockWaitSet = false
+		try {
+			const left = deadline - Date.now()
+			if (left <= 0) throw new SaveBusyError()
+			await connection.query('SET SESSION innodb_lock_wait_timeout = ?', [Math.max(1, Math.min(JUDGE_SAVE_LOCK_WAIT_SECONDS, Math.ceil(left / 1000)))])
+			lockWaitSet = true
+			await connection.beginTransaction()
+			const result = await work(connection)
+			if (Date.now() >= deadline) throw new SaveBusyError()
+			await connection.commit()
+			return result
+		} catch (error) {
+			await connection.rollback().catch(() => {})
+			throw error
+		} finally {
+			// The pooled connection goes back with the server's own lock wait.
+			if (lockWaitSet) await connection.query('SET SESSION innodb_lock_wait_timeout = DEFAULT').catch(() => {})
+			connection.release()
+		}
+	})
+}
+
 async function lockEventForWrite(connection: PoolConnection, eventId: string): Promise<void> {
 	const rows = await selectRows<RowDataPacket>(connection, `SELECT id FROM ${TABLE_EVENTS} WHERE id = ? FOR UPDATE`, [eventId])
 	if (rows.length === 0) {
@@ -2785,126 +2823,102 @@ async function lockEventForWrite(connection: PoolConnection, eventId: string): P
 }
 
 export async function updateContestantJudgeAssignments(eventId: string, contestantId: string, rawJudgeIds: unknown): Promise<EventScorer> {
-	return withTxRetry(() => updateContestantJudgeAssignmentsOnce(eventId, contestantId, rawJudgeIds))
+	return runEventWrite((connection) => updateContestantJudgeAssignmentsOnce(connection, eventId, contestantId, rawJudgeIds))
 }
 
-async function updateContestantJudgeAssignmentsOnce(eventId: string, contestantId: string, rawJudgeIds: unknown): Promise<EventScorer> {
-	const pool = await getPool()
-	const connection = await pool.getConnection()
+async function updateContestantJudgeAssignmentsOnce(connection: PoolConnection, eventId: string, contestantId: string, rawJudgeIds: unknown): Promise<EventScorer> {
+	await lockEventForWrite(connection, eventId)
 
-	try {
-		await connection.beginTransaction()
-		await lockEventForWrite(connection, eventId)
+	const event = await loadEventById(connection, eventId)
+	if (!event) {
+		throw new Error('Event not found.')
+	}
 
-		const event = await loadEventById(connection, eventId)
-		if (!event) {
-			throw new Error('Event not found.')
-		}
+	const contestantExists = event.contestants.some((contestant) => contestant.id === contestantId)
+	if (!contestantExists) {
+		throw new Error('Contestant not found for this event.')
+	}
 
-		const contestantExists = event.contestants.some((contestant) => contestant.id === contestantId)
-		if (!contestantExists) {
-			throw new Error('Contestant not found for this event.')
-		}
+	const updatedJudgeIds = normalizeJudgeAssignmentIds(event, rawJudgeIds)
+	const updatedSlots = ensurePresentationSlotsForAssignmentUpdates(event).map((slot) => (slot.contestantId === contestantId ? { ...slot, judgeIds: updatedJudgeIds } : slot))
+	const assignedJudgeIdsByContestant = new Map(updatedSlots.map((slot) => [slot.contestantId, new Set(slot.judgeIds)]))
 
-		const updatedJudgeIds = normalizeJudgeAssignmentIds(event, rawJudgeIds)
-		const updatedSlots = ensurePresentationSlotsForAssignmentUpdates(event).map((slot) => (slot.contestantId === contestantId ? { ...slot, judgeIds: updatedJudgeIds } : slot))
-		const assignedJudgeIdsByContestant = new Map(updatedSlots.map((slot) => [slot.contestantId, new Set(slot.judgeIds)]))
-
-		const updatedSubmissions = event.submissions.map((submission) => {
-			const filteredSavedContestantIds = Array.from(savedContestantIdsForSubmission(event, submission)).filter((savedContestantId) => {
-				const assignedJudgeIds = assignedJudgeIdsByContestant.get(savedContestantId)
-				if (!assignedJudgeIds) {
-					return true
-				}
-
-				return assignedJudgeIds.has(submission.judgeId)
-			})
-
-			return {
-				...submission,
-				savedContestantIds: filteredSavedContestantIds,
+	const updatedSubmissions = event.submissions.map((submission) => {
+		const filteredSavedContestantIds = Array.from(savedContestantIdsForSubmission(event, submission)).filter((savedContestantId) => {
+			const assignedJudgeIds = assignedJudgeIdsByContestant.get(savedContestantId)
+			if (!assignedJudgeIds) {
+				return true
 			}
+
+			return assignedJudgeIds.has(submission.judgeId)
 		})
 
-		const updatedEvent: EventScorer = {
-			...event,
-			presentationSlots: updatedSlots,
-			submissions: updatedSubmissions,
+		return {
+			...submission,
+			savedContestantIds: filteredSavedContestantIds,
 		}
+	})
 
-		await replacePresentationSlotsForEvent(connection, eventId, updatedSlots)
-		for (const submission of updatedSubmissions) {
-			const submissionId = await ensureSubmissionRow(connection, eventId, submission.judgeId, submission.submittedAt)
-			const savedContestantIds = Array.isArray(submission.savedContestantIds) ? submission.savedContestantIds : []
-			await replaceSavedContestantIds(connection, submissionId, savedContestantIds)
-		}
-
-		await connection.commit()
-		return updatedEvent
-	} catch (error) {
-		await connection.rollback()
-		throw error
-	} finally {
-		connection.release()
+	const updatedEvent: EventScorer = {
+		...event,
+		presentationSlots: updatedSlots,
+		submissions: updatedSubmissions,
 	}
+
+	await replacePresentationSlotsForEvent(connection, eventId, updatedSlots)
+	for (const submission of updatedSubmissions) {
+		const submissionId = await ensureSubmissionRow(connection, eventId, submission.judgeId, submission.submittedAt)
+		const savedContestantIds = Array.isArray(submission.savedContestantIds) ? submission.savedContestantIds : []
+		await replaceSavedContestantIds(connection, submissionId, savedContestantIds)
+	}
+
+	return updatedEvent
 }
 
 // Stage 4 review: the program save (program tag, section, master NOAT) is an event write too: it takes the event lock
 // first (D8), so an editor save waits for it and then meets the D28 check instead of writing over it.
 export async function updateContestantProgramTags(eventId: string, rawAssignments: unknown): Promise<EventScorer> {
-	return withTxRetry(() => updateContestantProgramTagsOnce(eventId, rawAssignments))
+	return runEventWrite((connection) => updateContestantProgramTagsOnce(connection, eventId, rawAssignments))
 }
 
-async function updateContestantProgramTagsOnce(eventId: string, rawAssignments: unknown): Promise<EventScorer> {
-	const pool = await getPool()
-	const connection = await pool.getConnection()
+async function updateContestantProgramTagsOnce(connection: PoolConnection, eventId: string, rawAssignments: unknown): Promise<EventScorer> {
+	await lockEventForWrite(connection, eventId)
 
-	try {
-		await connection.beginTransaction()
-		await lockEventForWrite(connection, eventId)
-
-		const event = await loadEventById(connection, eventId)
-		if (!event) {
-			throw new Error('Event not found.')
-		}
-
-		const assignments = normalizeProgramTagAssignments(event, rawAssignments)
-		const assignmentByContestantId = new Map(assignments.map((assignment) => [assignment.contestantId, assignment]))
-
-		for (const assignment of assignments) {
-			await connection.execute(
-				`UPDATE ${TABLE_CONTESTANTS}
-				 SET program_tag = ?, section = ?, noat_score = ?
-				 WHERE event_id = ? AND id = ?`,
-				[assignment.programTag, assignment.section ?? null, assignment.noatScore ?? null, eventId, assignment.contestantId],
-			)
-		}
-
-		const updatedEvent: EventScorer = {
-			...event,
-			contestants: event.contestants.map((contestant) => {
-				const matched = assignmentByContestantId.get(contestant.id)
-				if (!matched) {
-					return contestant
-				}
-
-				return {
-					...contestant,
-					programTag: matched.programTag ?? undefined,
-					section: matched.section ?? contestant.section,
-					noatScore: matched.noatScore ?? contestant.noatScore,
-				}
-			}),
-		}
-
-		await connection.commit()
-		return updatedEvent
-	} catch (error) {
-		await connection.rollback()
-		throw error
-	} finally {
-		connection.release()
+	const event = await loadEventById(connection, eventId)
+	if (!event) {
+		throw new Error('Event not found.')
 	}
+
+	const assignments = normalizeProgramTagAssignments(event, rawAssignments)
+	const assignmentByContestantId = new Map(assignments.map((assignment) => [assignment.contestantId, assignment]))
+
+	for (const assignment of assignments) {
+		await connection.execute(
+			`UPDATE ${TABLE_CONTESTANTS}
+			 SET program_tag = ?, section = ?, noat_score = ?
+			 WHERE event_id = ? AND id = ?`,
+			[assignment.programTag, assignment.section ?? null, assignment.noatScore ?? null, eventId, assignment.contestantId],
+		)
+	}
+
+	const updatedEvent: EventScorer = {
+		...event,
+		contestants: event.contestants.map((contestant) => {
+			const matched = assignmentByContestantId.get(contestant.id)
+			if (!matched) {
+				return contestant
+			}
+
+			return {
+				...contestant,
+				programTag: matched.programTag ?? undefined,
+				section: matched.section ?? contestant.section,
+				noatScore: matched.noatScore ?? contestant.noatScore,
+			}
+		}),
+	}
+
+	return updatedEvent
 }
 
 /** D28 (Stage 4): an editor save made from an older copy of the event; the route answers 409 with this message. */
@@ -2921,108 +2935,96 @@ export class EventConflictError extends Error {
  * page) the save goes through as before.
  */
 export async function updateEventDefinition(eventId: string, rawInput: unknown, options: { baseVersion?: string } = {}): Promise<EventScorer> {
-	return withTxRetry(() => updateEventDefinitionOnce(eventId, rawInput, options.baseVersion))
+	return runEventWrite((connection) => updateEventDefinitionOnce(connection, eventId, rawInput, options.baseVersion))
 }
 
-async function updateEventDefinitionOnce(eventId: string, rawInput: unknown, baseVersion: string | undefined): Promise<EventScorer> {
-	const pool = await getPool()
-	const connection = await pool.getConnection()
+async function updateEventDefinitionOnce(connection: PoolConnection, eventId: string, rawInput: unknown, baseVersion: string | undefined): Promise<EventScorer> {
+	await lockEventForWrite(connection, eventId)
 
-	try {
-		await connection.beginTransaction()
-		await lockEventForWrite(connection, eventId)
-
-		const existingEvent = await loadEventById(connection, eventId)
-		if (!existingEvent) {
-			throw new Error('Event not found.')
-		}
-		if (baseVersion !== undefined && eventDefinitionVersion(existingEvent) !== baseVersion) {
-			throw new EventConflictError()
-		}
-
-		const normalizedEvent = normalizeEventEditorInput(existingEvent, rawInput)
-
-		await deleteEventRows(connection, eventId)
-		await insertEventGraph(connection, normalizedEvent)
-
-		// Restore previous submissions mapped to new UUIDs
-		const subCriterionMap = new Map<string, string>()
-		for (const oldCriterion of existingEvent.criteria) {
-			const newCriterion = normalizedEvent.criteria.find((c) => c.id === oldCriterion.id) ?? normalizedEvent.criteria.find((c) => c.name === oldCriterion.name)
-			if (!newCriterion) continue
-			for (const oldSub of oldCriterion.subCriteria) {
-				const newSub = newCriterion.subCriteria.find((s) => s.id === oldSub.id) ?? newCriterion.subCriteria.find((s) => s.name === oldSub.name) ?? memberRenameTarget(oldCriterion, newCriterion, oldSub)
-				if (newSub) {
-					subCriterionMap.set(oldSub.id, newSub.id)
-				}
-			}
-		}
-
-		const validContestantIds = new Set(normalizedEvent.contestants.map((c) => c.id))
-		const validJudgeIds = new Set(normalizedEvent.judges.map((j) => j.id))
-		// B56 (owner 2026-11-26): a judge this save takes off an entry no longer counts there, as Edit Judge does (the score
-		// itself is kept). Only assignments this save removes are dropped from a judge's saved list; a judge left with no
-		// list counts only where still assigned (savedContestantIdsForSubmission).
-		const assignedBefore = new Map(existingEvent.contestants.map((c) => [c.id, new Set(assignedJudgeIdsForContestant(existingEvent, c.id))]))
-		const assignedAfter = new Map(normalizedEvent.contestants.map((c) => [c.id, new Set(assignedJudgeIdsForContestant(normalizedEvent, c.id))]))
-		const unassignedBySave = (judgeId: string, contestantId: string) => (assignedBefore.get(contestantId)?.has(judgeId) ?? false) && !(assignedAfter.get(contestantId)?.has(judgeId) ?? false)
-
-		for (const oldSubmission of existingEvent.submissions) {
-			if (!validJudgeIds.has(oldSubmission.judgeId)) {
-				continue
-			}
-
-			const newScores: ScoreMatrix = {}
-			for (const contestantId of Object.keys(oldSubmission.scores)) {
-				if (!validContestantIds.has(contestantId)) continue
-				newScores[contestantId] = {}
-				for (const oldSubId of Object.keys(oldSubmission.scores[contestantId] ?? {})) {
-					const newSubId = subCriterionMap.get(oldSubId)
-					if (newSubId) {
-						newScores[contestantId][newSubId] = oldSubmission.scores[contestantId][oldSubId]
-					}
-				}
-			}
-
-			const newSavedContestantIds = Array.isArray(oldSubmission.savedContestantIds)
-				? oldSubmission.savedContestantIds.filter((id) => validContestantIds.has(id) && !unassignedBySave(oldSubmission.judgeId, id))
-				: []
-
-			const newContestantDetails: JudgeContestantDetailsMap = {}
-			if (oldSubmission.contestantDetails) {
-				for (const contestantId of Object.keys(oldSubmission.contestantDetails)) {
-					if (validContestantIds.has(contestantId)) {
-						newContestantDetails[contestantId] = oldSubmission.contestantDetails[contestantId]
-					}
-				}
-			}
-
-			await upsertSubmissionWithScores(
-				connection,
-				normalizedEvent,
-				oldSubmission.judgeId,
-				oldSubmission.submittedAt,
-				newScores,
-				newSavedContestantIds,
-				newContestantDetails
-			)
-
-			normalizedEvent.submissions.push({
-				...oldSubmission,
-				scores: newScores,
-				savedContestantIds: newSavedContestantIds,
-				contestantDetails: newContestantDetails,
-			})
-		}
-
-		await connection.commit()
-		return normalizedEvent
-	} catch (error) {
-		await connection.rollback()
-		throw error
-	} finally {
-		connection.release()
+	const existingEvent = await loadEventById(connection, eventId)
+	if (!existingEvent) {
+		throw new Error('Event not found.')
 	}
+	if (baseVersion !== undefined && eventDefinitionVersion(existingEvent) !== baseVersion) {
+		throw new EventConflictError()
+	}
+
+	const normalizedEvent = normalizeEventEditorInput(existingEvent, rawInput)
+
+	await deleteEventRows(connection, eventId)
+	await insertEventGraph(connection, normalizedEvent)
+
+	// Restore previous submissions mapped to new UUIDs
+	const subCriterionMap = new Map<string, string>()
+	for (const oldCriterion of existingEvent.criteria) {
+		const newCriterion = normalizedEvent.criteria.find((c) => c.id === oldCriterion.id) ?? normalizedEvent.criteria.find((c) => c.name === oldCriterion.name)
+		if (!newCriterion) continue
+		for (const oldSub of oldCriterion.subCriteria) {
+			const newSub = newCriterion.subCriteria.find((s) => s.id === oldSub.id) ?? newCriterion.subCriteria.find((s) => s.name === oldSub.name) ?? memberRenameTarget(oldCriterion, newCriterion, oldSub)
+			if (newSub) {
+				subCriterionMap.set(oldSub.id, newSub.id)
+			}
+		}
+	}
+
+	const validContestantIds = new Set(normalizedEvent.contestants.map((c) => c.id))
+	const validJudgeIds = new Set(normalizedEvent.judges.map((j) => j.id))
+	// B56 (owner 2026-11-26): a judge this save takes off an entry no longer counts there, as Edit Judge does (the score
+	// itself is kept). Only assignments this save removes are dropped from a judge's saved list; a judge left with no
+	// list counts only where still assigned (savedContestantIdsForSubmission).
+	const assignedBefore = new Map(existingEvent.contestants.map((c) => [c.id, new Set(assignedJudgeIdsForContestant(existingEvent, c.id))]))
+	const assignedAfter = new Map(normalizedEvent.contestants.map((c) => [c.id, new Set(assignedJudgeIdsForContestant(normalizedEvent, c.id))]))
+	const unassignedBySave = (judgeId: string, contestantId: string) => (assignedBefore.get(contestantId)?.has(judgeId) ?? false) && !(assignedAfter.get(contestantId)?.has(judgeId) ?? false)
+
+	for (const oldSubmission of existingEvent.submissions) {
+		if (!validJudgeIds.has(oldSubmission.judgeId)) {
+			continue
+		}
+
+		const newScores: ScoreMatrix = {}
+		for (const contestantId of Object.keys(oldSubmission.scores)) {
+			if (!validContestantIds.has(contestantId)) continue
+			newScores[contestantId] = {}
+			for (const oldSubId of Object.keys(oldSubmission.scores[contestantId] ?? {})) {
+				const newSubId = subCriterionMap.get(oldSubId)
+				if (newSubId) {
+					newScores[contestantId][newSubId] = oldSubmission.scores[contestantId][oldSubId]
+				}
+			}
+		}
+
+		const newSavedContestantIds = Array.isArray(oldSubmission.savedContestantIds)
+			? oldSubmission.savedContestantIds.filter((id) => validContestantIds.has(id) && !unassignedBySave(oldSubmission.judgeId, id))
+			: []
+
+		const newContestantDetails: JudgeContestantDetailsMap = {}
+		if (oldSubmission.contestantDetails) {
+			for (const contestantId of Object.keys(oldSubmission.contestantDetails)) {
+				if (validContestantIds.has(contestantId)) {
+					newContestantDetails[contestantId] = oldSubmission.contestantDetails[contestantId]
+				}
+			}
+		}
+
+		await upsertSubmissionWithScores(
+			connection,
+			normalizedEvent,
+			oldSubmission.judgeId,
+			oldSubmission.submittedAt,
+			newScores,
+			newSavedContestantIds,
+			newContestantDetails
+		)
+
+		normalizedEvent.submissions.push({
+			...oldSubmission,
+			scores: newScores,
+			savedContestantIds: newSavedContestantIds,
+			contestantDetails: newContestantDetails,
+		})
+	}
+
+	return normalizedEvent
 }
 
 export async function getJudgeSessionByToken(token: string): Promise<JudgeSessionData | undefined> {
