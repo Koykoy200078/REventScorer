@@ -705,6 +705,14 @@ function blankNameError(label: string, position: number, savedName: string | und
 	return new Error(`${label} ${position} has no name${saved ? ` (saved as "${saved}")` : ''}.`)
 }
 
+// Phase 6 final review: a page opened (or a save queued) before the name check expanded a blank shared member row to
+// "Student 1 - ", "Student 2 - "; compacted that reads "Student 1 -", not blank, and was saved as a name while the other
+// members' rows lost their ids and scores. A member label with no wording counts as blank.
+function isMemberRowWithoutWording(name: string): boolean {
+	const match = name.match(/^(.*\S)\s+-$/)
+	return match !== null && memberIndexFromLabel(match[1]) !== null
+}
+
 function normalizeContestantsForAdminEditor(rawContestants: AdminEventEditorInput['contestants'], replacedIds?: Map<string, string>, storedSections: ReadonlyMap<string, string> = new Map(), storedNames: ReadonlyMap<string, string> = new Map()): EventContestant[] {
 	if (!Array.isArray(rawContestants)) {
 		throw new Error('Contestants payload must be an array.')
@@ -892,7 +900,7 @@ function normalizeCriteriaForAdminEditor(rawCriteria: AdminEventEditorInput['cri
 				}
 
 				const subCriterionName = compactWhitespace(String(rawSubCriterion.name ?? ''))
-				if (subCriterionName.length === 0) {
+				if (subCriterionName.length === 0 || isMemberRowWithoutWording(subCriterionName)) {
 					throw blankNameError(`Criterion ${criterionIndex + 1}, sub-criterion`, subCriterionIndex + 1, previousSubCriterionNames.get(String('id' in rawSubCriterion ? (rawSubCriterion.id ?? '') : '')))
 				}
 
