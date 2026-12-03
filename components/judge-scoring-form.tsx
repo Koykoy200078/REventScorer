@@ -26,6 +26,7 @@ import { baselineAfterSave, browserDraftStorage, DRAFT_WRITE_DELAY_MS, draftToKe
 import type { ContestantBaseline, DraftOutcome, DraftStatus, QueuedSave } from '@/lib/judge/draft-state'
 import { clearContestantDraft, loadDraft, readContestantDraft, saveContestantDraft } from '@/lib/judge/draft-store'
 import type { ContestantDraft } from '@/lib/judge/draft-store'
+import { EditMarks } from '@/lib/judge/edit-marks'
 import { migrateLegacyDirectRating } from '@/lib/judge/legacy-direct'
 import { buildInputContestantDetails, buildInputMatrix, detectInitiallyScoredContestants, hasPositiveDraftScore } from '@/lib/judge/matrix'
 import type { InputContestantDetailsMap, InputScoreMatrix } from '@/lib/judge/matrix'
@@ -129,6 +130,9 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 	const baselinesRef = useRef<Record<string, ContestantBaseline>>(loadedBaselines)
 	const latestStateRef = useRef({ scores, contestantDetails, queuedCount: 0 })
 	const touchedContestantIdsRef = useRef(new Set<string>())
+	// D48 final review: the cells and details the judge changed on this page since each entry's last confirmed save; a
+	// save sends them even when they are back at the value the page last knew.
+	const [editMarks] = useState(() => new EditMarks())
 	const pendingDraftIdsRef = useRef(new Set<string>())
 	const draftOutcomesRef = useRef(new Map<string, DraftOutcome>())
 	const draftTimerRef = useRef<number | null>(null)
@@ -344,6 +348,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 					setScores((previous) => ({ ...previous, [contestantId]: restoredRow(criteria, previous[contestantId], row.values, lockedSubCriterionIds(contestantId)) }))
 					setContestantDetails((previous) => ({ ...previous, [contestantId]: restoredDetails(previous[contestantId], row.details) }))
 					touchedContestantIdsRef.current.delete(contestantId)
+					editMarks.clear(contestantId)
 					draftOutcomesRef.current.delete(contestantId)
 					formSinceRef.current.set(contestantId, Date.parse(uploadedQueuedAt))
 					setDraftStatus(summarizeDraftStatus(draftOutcomesRef.current))
@@ -353,7 +358,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 			if (writeNow) flushDraftWrites()
 			else scheduleDraftWrite()
 		},
-		[criteria, directRatingConfig, flushDraftWrites, lockedSubCriterionIds, rawCriteria, scheduleDraftWrite],
+		[criteria, directRatingConfig, editMarks, flushDraftWrites, lockedSubCriterionIds, rawCriteria, scheduleDraftWrite],
 	)
 
 	function updateScore(contestantId: string, subCriterionId: string, value: string, maxScore: number): void {
@@ -366,6 +371,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 				[subCriterionId]: normalizedValue,
 			},
 		}))
+		editMarks.markCell(contestantId, subCriterionId)
 		noteJudgeChange(contestantId)
 	}
 
@@ -377,6 +383,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 				[field]: value,
 			},
 		}))
+		editMarks.markDetails(contestantId)
 		noteJudgeChange(contestantId)
 	}
 
@@ -773,11 +780,16 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 		// D37: a save of this entry still queued here may reach the server first (its upload may be on the wire): this save
 		// also carries every cell and the details that one sent, so it replaces it in any order. Once this one is stored,
 		// that queued save is removed, but not a newer one queued meanwhile (another tab).
+		// D48 final review: the cells and details changed on this page since the entry's last confirmed save go too, even
+		// when back at the value the page last knew: the server may hold another device's value of them by now.
 		const queuedId = queuedScoreUploadId(token, activeContestant.id)
 		const queuedBefore = freshQueuedUpload(queuedId)
 		const baseline = baselinesRef.current[activeContestant.id]
-		const changes = buildContestantChanges(activeContestant, criteria, rawCriteria, scores, baseline?.inputs, new Set(Object.keys(queuedBefore?.payload.scores[activeContestant.id] ?? {})))
-		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, { [activeContestant.id]: changes }, contestantDetails, baseline?.details, queuedBefore?.payload.contestantDetails?.[activeContestant.id] !== undefined)
+		const editedBefore = editMarks.snapshot(activeContestant.id)
+		const alwaysSend = new Set([...Object.keys(queuedBefore?.payload.scores[activeContestant.id] ?? {}), ...editMarks.cells(activeContestant.id)])
+		const changes = buildContestantChanges(activeContestant, criteria, rawCriteria, scores, baseline?.inputs, alwaysSend)
+		const detailsAlwaysSent = queuedBefore?.payload.contestantDetails?.[activeContestant.id] !== undefined || editMarks.detailsChanged(activeContestant.id)
+		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, { [activeContestant.id]: changes }, contestantDetails, baseline?.details, detailsAlwaysSent)
 		const currentName = activeContestant.name
 		const nextIndex = advanceTarget(activeContestantIndex, contestants.length, adminEditMode)
 
@@ -785,6 +797,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 			const responseBody = await oneUploadAtATime(() => submitPayload(requestPayload))
 			if (queuedBefore) removeQueuedScoreUpload(queuedId, queuedBefore.queuedAt)
 			confirmSavedScores(activeContestant.id, requestPayload, true)
+			editMarks.clearSent(activeContestant.id, editedBefore)
 			refreshQueuedUploads()
 
 			if (responseBody.submittedAt) {
@@ -999,12 +1012,14 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 	const applyBatch = (percent: BatchPercent) => {
 		if (scope.length === 0) return
 		setScores((previous) => ({ ...previous, [activeContestantId]: batchFillRow(previous[activeContestantId] ?? {}, scope, maxBySubId, percent) }))
+		for (const subCriterionId of scope) editMarks.markCell(activeContestantId, subCriterionId)
 		noteJudgeChange(activeContestantId)
 	}
 	const resetScope = () => {
 		if (enteredInScope === 0) return
 		if (!window.confirm(resetConfirmText(scopeLabel, enteredInScope))) return
 		setScores((previous) => ({ ...previous, [activeContestantId]: resetRow(previous[activeContestantId] ?? {}, scope) }))
+		for (const subCriterionId of scope) editMarks.markCell(activeContestantId, subCriterionId)
 		noteJudgeChange(activeContestantId)
 	}
 	// Step 9: the figures (spec §4.1-4.5). The preview shows "—" until the entry is scored (R10).

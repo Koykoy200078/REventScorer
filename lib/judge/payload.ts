@@ -67,7 +67,8 @@ export function buildContestantRow(contestant: EventContestant, criteria: EventC
  * from `baselineInputs` (what the page last loaded or saved; a cell it never saw counts as 0). With no baseline, the
  * whole row. A legacy 3-field event's summed interview key is part of the row, so it goes whenever its sum changed.
  * `alwaysSend` (D37): the cells a save of the entry still queued on this device sent; that save may land first, so
- * these go too, whatever their value, and this save replaces it in any order.
+ * these go too, whatever their value, and this save replaces it in any order. The page adds the cells the judge changed
+ * on it since the entry's last confirmed save (D48 final review), even when back at the baseline.
  */
 export function buildContestantChanges(contestant: EventContestant, criteria: EventCriterion[], rawCriteria: EventCriterion[], scores: InputScoreMatrix, baselineInputs: Record<string, number> | undefined, alwaysSend: ReadonlySet<string> = new Set()): Record<string, number> {
 	const row = buildContestantRow(contestant, criteria, rawCriteria, scores)
@@ -108,7 +109,8 @@ export function buildScorePayload(contestants: EventContestant[], criteria: Even
  * D48 (Phase 6 batch 4): with a baseline, the details go only when they differ from it (trimmed), and then all of them,
  * as the server replaces them together; the same details are not sent, so details saved since on another device stay.
  * `detailsQueued` (D37): a save of the entry still queued on this device sent details; that save may land first, so
- * this one sends its details too, whatever they are (an empty object clears them).
+ * this one sends its details too, whatever they are (an empty object clears them). The page also sets it when the judge
+ * changed the details on it since the entry's last confirmed save (D48 final review).
  */
 export function buildSaveRequest(contestantId: string, scores: ScoreMatrix, contestantDetails: InputContestantDetailsMap, baselineDetails?: InputContestantDetailsMap[string], detailsQueued = false): SubmitScoresRequestBody {
 	const details = contestantDetails[contestantId]
