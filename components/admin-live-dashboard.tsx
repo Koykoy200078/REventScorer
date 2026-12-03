@@ -464,7 +464,8 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 				for (const pendingSave of pendingSaves) {
 					try {
 						const responseBody = await patchAdminEvent(pendingSave.requestBody, pendingSave.eventId)
-						removeQueuedAdminSaveAction(pendingSave.id)
+						// D79: only while the item still holds this save; one queued again meanwhile (another tab) goes later.
+						removeQueuedAdminSaveAction(pendingSave.id, pendingSave.queuedAt)
 						syncedCount += 1
 
 						setEvent(responseBody.event)
@@ -491,7 +492,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 						}
 
 						if (syncError instanceof AdminSaveError && typeof syncError.status === 'number' && syncError.status >= 400 && syncError.status < 500) {
-							removeQueuedAdminSaveAction(pendingSave.id)
+							removeQueuedAdminSaveAction(pendingSave.id, pendingSave.queuedAt)
 
 							if (!permanentErrorMessage) {
 								permanentErrorMessage = `Auto-upload skipped ${pendingSave.summary}: ${syncError.message}`

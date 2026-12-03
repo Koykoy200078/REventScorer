@@ -37,6 +37,9 @@ export const QUEUED_ADMIN_SAVES_STORAGE_KEY = 'eventscorer:queued-admin-saves:v1
 
 export const ADMIN_SAVE_AUTO_SYNC_INTERVAL_MS = 15_000
 
+// D79: the queue time an entry stored without one reads as (always the same, so its upload can remove it).
+const UNKNOWN_QUEUED_AT = '1970-01-01T00:00:00.000Z'
+
 export class AdminSaveError extends Error {
 	status?: number
 
@@ -104,7 +107,8 @@ export function readQueuedAdminSaveActions(): QueuedAdminSaveAction[] {
 
 			const eventId = typeof item.eventId === 'string' ? item.eventId.trim() : ''
 			const kind = item.kind === 'program-assignment' || item.kind === 'judge-assignment' || item.kind === 'event-editor' ? item.kind : null
-			const queuedAt = typeof item.queuedAt === 'string' ? item.queuedAt : new Date().toISOString()
+			// D79: an entry stored without a queue time reads the same each time, so its upload can remove it.
+			const queuedAt = typeof item.queuedAt === 'string' ? item.queuedAt : UNKNOWN_QUEUED_AT
 			const summary = typeof item.summary === 'string' && item.summary.trim().length > 0 ? item.summary.trim() : 'admin save action'
 
 			if (!eventId || !kind) {
@@ -205,9 +209,21 @@ export function upsertQueuedAdminSaveAction(action: QueuedAdminSaveAction): void
 	writeQueuedAdminSaveActions(queue)
 }
 
-export function removeQueuedAdminSaveAction(actionId: string): void {
+/**
+ * D79 (Phase 6): the queued save with this id as stored now, or undefined when it is gone. The page reads an entry again
+ * just before it sends it: a direct save (or another tab) may have replaced or removed it meanwhile.
+ */
+export function freshQueuedAdminSaveAction(actionId: string): QueuedAdminSaveAction | undefined {
+	return readQueuedAdminSaveActions().find((entry) => entry.id === actionId)
+}
+
+/**
+ * Removes a queued save. D79: with `expectedQueuedAt` (the queue time of the save that went), only while the item still
+ * holds that save: one queued again meanwhile (another tab) is newer and stays.
+ */
+export function removeQueuedAdminSaveAction(actionId: string, expectedQueuedAt?: string): void {
 	const queue = readQueuedAdminSaveActions()
-	const nextQueue = queue.filter((entry) => entry.id !== actionId)
+	const nextQueue = queue.filter((entry) => entry.id !== actionId || (expectedQueuedAt !== undefined && entry.queuedAt !== expectedQueuedAt))
 
 	if (nextQueue.length === queue.length) {
 		return
