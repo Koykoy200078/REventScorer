@@ -673,11 +673,12 @@ export function RatingSheet() {
 			judges: normalizedJudges,
 			// D17: an Update keeps the ids of the loaded parts, so judge pages opened before it keep saving to them.
 			criteria: editEventId && loadedEvent ? withLoadedSubCriterionIds(buildDirectRatingCriteriaFromConfig(normalizeDirectRatingConfig(directRatingConfig)), loadedEvent.event.criteria) : buildDirectRatingCriteriaFromConfig(normalizeDirectRatingConfig(directRatingConfig)),
-			presentationSlots: updateSlots ?? entries.map((entry, index) => {
-				const entryNumber = index + 1
+			// B130 (Phase 6 batch 4): a blank row sends no applicant, so it gets no slot; the slots count the applicants sent,
+			// while the typed ranges still count the rows as shown.
+			presentationSlots: updateSlots ?? entries.map((entry, index) => ({ entry, rowNumber: index + 1 })).filter(({ entry }) => entry.name.trim().length > 0).map(({ rowNumber }, slotIndex) => {
 				let assignedJudges = judges.filter(j => {
 					if (!j.assignedRange || !j.assignedRange.trim()) return true
-					return isNumberInRange(entryNumber, j.assignedRange)
+					return isNumberInRange(rowNumber, j.assignedRange)
 				})
 				
 				if (assignedJudges.length === 0) {
@@ -686,14 +687,14 @@ export function RatingSheet() {
 
 				if (editEventId) {
 					return {
-						label: `Slot ${entryNumber}`,
-						contestantIndex: index,
+						label: `Slot ${slotIndex + 1}`,
+						contestantIndex: slotIndex,
 						judgeIds: assignedJudges.map(j => j.id)
 					}
 				} else {
 					return {
-						label: `Slot ${entryNumber}`,
-						contestantIndex: index,
+						label: `Slot ${slotIndex + 1}`,
+						contestantIndex: slotIndex,
 						judgeNames: assignedJudges.map(j => j.name)
 					}
 				}
