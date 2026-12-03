@@ -9,6 +9,8 @@ export interface SubmitScoresRequestBody {
 export interface SubmitScoresResponseBody {
 	error?: string
 	submittedAt?: string
+	/** D78: the saved entry as the server now keeps it (read through lib/judge/stored-save.ts storedSaveFromAnswer). */
+	saved?: unknown
 }
 
 export interface QueuedScoreUpload {

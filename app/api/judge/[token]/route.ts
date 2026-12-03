@@ -152,11 +152,19 @@ export async function POST(request: Request, context: { params: Promise<{ token:
 		// B42 (Stage 3): the scores are stored; the live update waits at most 2 s and never fails the save.
 		await broadcastScoreUpdate(realtimePayload, { origins: getBroadcastOrigins() })
 
+		// D78 (owner 2026-12-04: "Update it after Save"): the entry as the server now keeps it (the sent cells merged over
+		// the stored ones, D39, and its details), so the page shows a cell another device saved since (lib/judge/stored-save.ts).
+		const stored = submission.event.submissions.find((candidate) => candidate.judgeId === submission.judge.id)
 		return Response.json({
 			ok: true,
 			eventId: submission.event.id,
 			judgeName: submission.judge.name,
 			submittedAt: submission.submittedAt,
+			saved: {
+				contestantId: body.contestantId,
+				scores: stored?.scores[body.contestantId] ?? {},
+				contestantDetails: stored?.contestantDetails?.[body.contestantId] ?? null,
+			},
 		})
 	} catch (error) {
 		// D6 (Stage 3): a refusal of the save keeps its status; anything else (a database error, say) is a 503, so the

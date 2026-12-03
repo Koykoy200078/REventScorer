@@ -22,11 +22,13 @@ import { DockSpacer, DockStatus, DockSum, DockTerm, DockTotal, type DockVariant 
 import { TabPanel, Tabs } from '@/components/ui/tabs'
 
 import { deriveDirectRatingConfigFromCriteria, detectDirectRatingScoreFields, normalizeDirectRatingConfig } from '@/lib/direct-rating-config'
-import { baselineAfterSave, browserDraftStorage, DRAFT_WRITE_DELAY_MS, draftToKeep, formFollowsSave, hasUnsavedChanges, initialBaselines, ownDraftToKeep, queuedRowToShow, queuedSaveBaseline, restoredDetails, restoredRow, savedFormRow, storedDraftToKeep, summarizeDraftStatus, writePendingDrafts } from '@/lib/judge/draft-state'
+import { browserDraftStorage, DRAFT_WRITE_DELAY_MS, draftToKeep, formFollowsSave, hasUnsavedChanges, initialBaselines, ownDraftToKeep, queuedRowToShow, queuedSaveBaseline, restoredDetails, restoredRow, savedFormRow, storedDraftToKeep, summarizeDraftStatus, writePendingDrafts } from '@/lib/judge/draft-state'
 import type { ContestantBaseline, DraftOutcome, DraftStatus, QueuedSave } from '@/lib/judge/draft-state'
 import { clearContestantDraft, loadDraft, readContestantDraft, saveContestantDraft } from '@/lib/judge/draft-store'
 import type { ContestantDraft } from '@/lib/judge/draft-store'
 import { EditMarks } from '@/lib/judge/edit-marks'
+import { baselineAfterStoredSave, formDetailsAfterStoredSave, formRowAfterStoredSave, storedSaveFromAnswer, storedSaveToShow, withRowChanges } from '@/lib/judge/stored-save'
+import type { StoredSave } from '@/lib/judge/stored-save'
 import { migrateLegacyDirectRating } from '@/lib/judge/legacy-direct'
 import { buildInputContestantDetails, buildInputMatrix, detectInitiallyScoredContestants, hasPositiveDraftScore } from '@/lib/judge/matrix'
 import type { InputContestantDetailsMap, InputScoreMatrix } from '@/lib/judge/matrix'
@@ -330,16 +332,53 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 	// (in another tab of the judge link, or the admin edit tab) is newer than the form, so the form
 	// yields to it: it shows the uploaded row, and the contestant is settled like one this page never
 	// changed (its draft here is cleared, or kept only if it follows that save).
+	// D78 (owner 2026-12-04: "Update it after Save"): a direct save's answer gives the entry as the server now keeps it
+	// (`stored`); it becomes the baseline, and the cells and details the save did not send show it, unless the judge
+	// changed them while the save was on its way (lib/judge/stored-save.ts). An uploaded queued save leaves the form as before.
 	const confirmSavedScores = useCallback(
-		(contestantId: string, payload: SubmitScoresRequestBody, writeNow: boolean, uploadedQueuedAt?: string) => {
-			const baseline = baselineAfterSave(rawCriteria, directRatingConfig, contestantId, payload, baselinesRef.current[contestantId])
-			// The route keeps the sent details, or the old ones when none were sent (B45).
+		(contestantId: string, payload: SubmitScoresRequestBody, writeNow: boolean, uploadedQueuedAt?: string, stored: StoredSave | null = null) => {
+			const fromServer = uploadedQueuedAt === undefined ? storedSaveToShow(criteria, stored) : null
+			const baseline = baselineAfterStoredSave(rawCriteria, criteria, directRatingConfig, contestantId, payload, baselinesRef.current[contestantId], fromServer)
+			// The route keeps the sent details, or the old ones when none were sent (B45); a direct save's answer names them.
 			const sentDetails = payload.contestantDetails?.[contestantId]
-			if (sentDetails) setStoredDetails((previous) => ({ ...previous, [contestantId]: sentDetails }))
+			if (fromServer) {
+				setStoredDetails((previous) => {
+					const next = { ...previous }
+					if (fromServer.details) next[contestantId] = fromServer.details
+					else delete next[contestantId]
+					return next
+				})
+			} else if (sentDetails) {
+				setStoredDetails((previous) => ({ ...previous, [contestantId]: sentDetails }))
+			}
 			baselinesRef.current = { ...baselinesRef.current, [contestantId]: baseline }
 			if (uploadedQueuedAt === undefined) {
 				uploadedQueuedAtRef.current.delete(contestantId)
 				seenSaveRef.current.delete(contestantId)
+				if (fromServer) {
+					// Kept as typed: the cells this save sent, those still edit-marked (the save cleared its own marks first, so
+					// these changed while it was on its way), and the locked NOAT cell; the details likewise.
+					const sent = new Set(Object.keys(payload.scores[contestantId] ?? {}))
+					const keep = () => new Set([...editMarks.cells(contestantId), ...lockedSubCriterionIds(contestantId)])
+					const detailsSent = sentDetails !== undefined
+					const latest = latestStateRef.current
+					const row = formRowAfterStoredSave(criteria, latest.scores[contestantId], fromServer, sent, keep())
+					const details = formDetailsAfterStoredSave(latest.contestantDetails[contestantId], fromServer, detailsSent, editMarks.detailsChanged(contestantId))
+					// The draft write below reads latestStateRef: it sees the shown values now, not after the next render.
+					latestStateRef.current = {
+						...latest,
+						scores: row ? withRowChanges(latest.scores, contestantId, row) : latest.scores,
+						contestantDetails: details ? { ...latest.contestantDetails, [contestantId]: details } : latest.contestantDetails,
+					}
+					setScores((previous) => {
+						const changes = formRowAfterStoredSave(criteria, previous[contestantId], fromServer, sent, keep())
+						return changes ? withRowChanges(previous, contestantId, changes) : previous
+					})
+					setContestantDetails((previous) => {
+						const next = formDetailsAfterStoredSave(previous[contestantId], fromServer, detailsSent, editMarks.detailsChanged(contestantId))
+						return next ? { ...previous, [contestantId]: next } : previous
+					})
+				}
 			} else {
 				uploadedQueuedAtRef.current.set(contestantId, uploadedQueuedAt)
 				seenSaveRef.current.set(contestantId, { ...baseline, queuedAt: uploadedQueuedAt })
@@ -796,8 +835,9 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 		try {
 			const responseBody = await oneUploadAtATime(() => submitPayload(requestPayload))
 			if (queuedBefore) removeQueuedScoreUpload(queuedId, queuedBefore.queuedAt)
-			confirmSavedScores(activeContestant.id, requestPayload, true)
+			// D78: the marks this save carried are cleared first, so the marks left are changes made while it was on its way.
 			editMarks.clearSent(activeContestant.id, editedBefore)
+			confirmSavedScores(activeContestant.id, requestPayload, true, undefined, storedSaveFromAnswer(responseBody, activeContestant.id))
 			refreshQueuedUploads()
 
 			if (responseBody.submittedAt) {
