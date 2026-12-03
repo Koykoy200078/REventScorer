@@ -698,7 +698,14 @@ function buildEvent(input: CreateEventInput): EventScorer {
 
 // D18 (Stage 4): neither the admin editor nor the rating sheet has a section field, so a contestant the payload sends
 // without one keeps its stored section (by id, as D7 keeps emails); a section the payload sends is taken.
-function normalizeContestantsForAdminEditor(rawContestants: AdminEventEditorInput['contestants'], replacedIds?: Map<string, string>, storedSections: ReadonlyMap<string, string> = new Map()): EventContestant[] {
+// Phase 6 batch 3 (D41, D51; owner 2026-12-03): a blank name is refused, naming the row and the name it has saved. Skipped,
+// as before, the save deleted that judge (with their link), entry, criterion or sub-criterion and every score for it.
+function blankNameError(label: string, position: number, savedName: string | undefined): Error {
+	const saved = compactWhitespace(String(savedName ?? ''))
+	return new Error(`${label} ${position} has no name${saved ? ` (saved as "${saved}")` : ''}.`)
+}
+
+function normalizeContestantsForAdminEditor(rawContestants: AdminEventEditorInput['contestants'], replacedIds?: Map<string, string>, storedSections: ReadonlyMap<string, string> = new Map(), storedNames: ReadonlyMap<string, string> = new Map()): EventContestant[] {
 	if (!Array.isArray(rawContestants)) {
 		throw new Error('Contestants payload must be an array.')
 	}
@@ -707,14 +714,14 @@ function normalizeContestantsForAdminEditor(rawContestants: AdminEventEditorInpu
 	const usedNames = new Set<string>()
 	const contestants: EventContestant[] = []
 
-	for (const rawContestant of rawContestants) {
+	for (const [index, rawContestant] of rawContestants.entries()) {
 		if (!rawContestant || typeof rawContestant !== 'object') {
 			continue
 		}
 
 		const contestantName = compactWhitespace(String(rawContestant.name ?? ''))
 		if (contestantName.length === 0) {
-			continue
+			throw blankNameError('Entry', index + 1, storedNames.get(String(rawContestant.id ?? '')))
 		}
 
 		const nameKey = contestantName.toLowerCase()
@@ -762,14 +769,14 @@ function normalizeJudgesForAdminEditor(rawJudges: AdminEventEditorInput['judges'
 	const usedTokens = new Set<string>(storedJudges.map((judge) => judge.token))
 	const judges: EventJudge[] = []
 
-	for (const rawJudge of rawJudges) {
+	for (const [index, rawJudge] of rawJudges.entries()) {
 		if (!rawJudge || typeof rawJudge !== 'object') {
 			continue
 		}
 
 		const judgeName = compactWhitespace(String(rawJudge.name ?? ''))
 		if (judgeName.length === 0) {
-			continue
+			throw blankNameError('Judge', index + 1, storedById.get(String(rawJudge.id ?? ''))?.name)
 		}
 
 		const nameKey = judgeName.toLowerCase()
@@ -860,32 +867,33 @@ function normalizeCriteriaForAdminEditor(rawCriteria: AdminEventEditorInput['cri
 	// D39: a criterion keeps its id when the payload gives it; one sent without a known id takes the id of the
 	// existing criterion with the same name (the rating sheet sends none).
 	const previousCriteriaById = new Map(previousCriteria.map((criterion) => [criterion.id, criterion]))
+	const previousSubCriterionNames = new Map(previousCriteria.flatMap((criterion) => criterion.subCriteria.map((subCriterion) => [subCriterion.id, subCriterion.name] as const)))
 	const claimedCriterionIds = new Set(
 		rawCriteria
 			.map((rawCriterion) => (rawCriterion && typeof rawCriterion === 'object' && typeof rawCriterion.id === 'string' ? rawCriterion.id : ''))
 			.filter((id) => previousCriteriaById.has(id)),
 	)
 
-	for (const rawCriterion of rawCriteria) {
+	for (const [criterionIndex, rawCriterion] of rawCriteria.entries()) {
 		if (!rawCriterion || typeof rawCriterion !== 'object') {
 			continue
 		}
 
 		const criterionName = compactWhitespace(String(rawCriterion.name ?? ''))
 		if (criterionName.length === 0) {
-			continue
+			throw blankNameError('Criterion', criterionIndex + 1, previousCriteriaById.get(String(rawCriterion.id ?? ''))?.name)
 		}
 
 		const rawSubCriteria = Array.isArray(rawCriterion.subCriteria) ? rawCriterion.subCriteria : []
 		const baseSubCriteria = rawSubCriteria
-			.map((rawSubCriterion) => {
+			.map((rawSubCriterion, subCriterionIndex) => {
 				if (!rawSubCriterion || typeof rawSubCriterion !== 'object') {
 					return null
 				}
 
 				const subCriterionName = compactWhitespace(String(rawSubCriterion.name ?? ''))
 				if (subCriterionName.length === 0) {
-					return null
+					throw blankNameError(`Criterion ${criterionIndex + 1}, sub-criterion`, subCriterionIndex + 1, previousSubCriterionNames.get(String('id' in rawSubCriterion ? (rawSubCriterion.id ?? '') : '')))
 				}
 
 				const id = 'id' in rawSubCriterion && typeof rawSubCriterion.id === 'string' ? rawSubCriterion.id : undefined
@@ -1035,7 +1043,12 @@ function normalizeEventEditorInput(previousEvent: EventScorer, rawInput: unknown
 	const showRubricLegend = typeof source.showRubricLegend === 'boolean' ? source.showRubricLegend : previousEvent.showRubricLegend !== false
 	// Over-long ids the page made for new contestants and judges, and the UUIDs that replace them (B46).
 	const replacedIds = new Map<string, string>()
-	const contestants = normalizeContestantsForAdminEditor(source.contestants ?? [], replacedIds, new Map(previousEvent.contestants.filter((contestant) => contestant.section).map((contestant) => [contestant.id, String(contestant.section)])))
+	const contestants = normalizeContestantsForAdminEditor(
+		source.contestants ?? [],
+		replacedIds,
+		new Map(previousEvent.contestants.filter((contestant) => contestant.section).map((contestant) => [contestant.id, String(contestant.section)])),
+		new Map(previousEvent.contestants.map((contestant) => [contestant.id, contestant.name])),
+	)
 	const judges = normalizeJudgesForAdminEditor(source.judges ?? [], previousEvent.judges, replacedIds)
 	const criteria = normalizeCriteriaForAdminEditor(source.criteria ?? [], contestants, previousEvent.criteria)
 	const presentationSlots = normalizePresentationSlotsForAdminEditor(source.presentationSlots, contestants, judges, replacedIds)

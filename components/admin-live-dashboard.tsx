@@ -29,6 +29,7 @@ import { adminFormulaSentence, scoringKind } from '@/lib/admin/formula'
 import { adminKpis, programCohorts } from '@/lib/admin/kpis'
 import { type JudgeSheet, judgeSheet, judgesWithSheets } from '@/lib/admin/judge-sheet'
 import { assignedJudgeIdsForContestant, scoresDroppedByEditorSave } from '@/lib/admin/judges'
+import { editorNameProblems, nameRefusal } from '@/lib/admin/name-check'
 import { observationsLog, remarkItems } from '@/lib/admin/observations-log'
 import { podiumPlaces } from '@/lib/admin/podium'
 import { buildProgramAssignmentsFromEvent, type ProgramLabel, resolveProgramLabel } from '@/lib/admin/program'
@@ -919,7 +920,17 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 	// B56 (owner 2026-11-26): a save that takes a judge off an entry they scored drops that score, as Edit Judge does,
 	// so Save first names those judges and entries and asks. The sign-in retry and the queue save as asked before.
 	const [editorRemovals, setEditorRemovals] = useState<Array<{ judgeName: string; contestantName: string }> | null>(null)
+	// Phase 6 batch 3 (D41, D51; owner 2026-12-03): a cleared or repeated name refuses the save and names the rows, before
+	// any question; the server skipped a blank name, so the save deleted that row and every score for it.
+	const editorErrorRef = useRef<HTMLParagraphElement>(null)
 	const requestEditorSave = () => {
+		const nameIssues = editorNameProblems(event, eventEditorDraft)
+		if (nameIssues.length > 0) {
+			setEventEditorNotice(null)
+			setEventEditorError(nameRefusal(nameIssues))
+			window.setTimeout(() => editorErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50)
+			return
+		}
 		const removals = scoresDroppedByEditorSave(event, compiled.judgeBreakdown, prepareEventEditorPayloadForSubmit(eventEditorDraft, event))
 		if (removals.length > 0) {
 			setEditorRemovals(removals)
@@ -1326,7 +1337,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 								</div>
 							</div>
 
-							{eventEditorError ? <p data-testid='editor-error' className='mt-4 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 font-body-sm text-body-sm text-rose-800'>{eventEditorError}</p> : null}
+							{eventEditorError ? <p ref={editorErrorRef} role='alert' data-testid='editor-error' className='mt-4 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 font-body-sm text-body-sm text-rose-800'>{eventEditorError}</p> : null}
 							{eventEditorNotice ? <p data-testid='editor-notice' className='mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-body-sm text-body-sm text-emerald-800'>{eventEditorNotice}</p> : null}
 
 							{showEventEditor ? (
