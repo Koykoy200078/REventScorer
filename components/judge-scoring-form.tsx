@@ -34,7 +34,7 @@ import { remarkHint } from '@/lib/judge/remark'
 import { batchFillRow, batchScope, countEntered, resetConfirmText, resetRow } from '@/lib/judge/presets'
 import type { BatchPercent } from '@/lib/judge/presets'
 import { normalizeScoreInput } from '@/lib/judge/score-input'
-import { addNotSavedUpload, AUTO_SYNC_INTERVAL_MS, dismissNotSavedUpload, isServerUnreachableScoreUploadError, judgeUploadOutcome, listNotSavedUploadsForToken, listQueuedScoreUploadsForToken, type NotSavedUpload, queuedScoreUploadId, removeQueuedScoreUpload, SubmitScoresError, upsertQueuedScoreUpload } from '@/lib/judge/score-queue'
+import { addNotSavedUpload, AUTO_SYNC_INTERVAL_MS, dismissNotSavedUpload, freshQueuedUpload, isServerUnreachableScoreUploadError, judgeUploadOutcome, listNotSavedUploadsForToken, listQueuedScoreUploadsForToken, type NotSavedUpload, queuedScoreUploadId, removeQueuedScoreUpload, SubmitScoresError, upsertQueuedScoreUpload } from '@/lib/judge/score-queue'
 import type { QueuedScoreUpload, SubmitScoresRequestBody, SubmitScoresResponseBody } from '@/lib/judge/score-queue'
 import { browserStepMismatch, firstStepMismatch, stepCheckOrder } from '@/lib/judge/step-check'
 import { advanceTarget, cellTotals, enteredCount, memberStatus, percentOf, rosterStatus, saveButtonLabel } from '@/lib/judge/status'
@@ -82,6 +82,7 @@ const BODY_INNER = {
 export function JudgeScoringForm({ token, eventTitle, eventDescription, eventScoringType, initialView, contestants, criteria: rawCriteria, judge, rubricLegend, showRubricLegend, directRatingConfig, presentationSlots, existingScores: rawExistingScores, existingSavedContestantIds, existingContestantDetails, submittedAt, initialContestantId, adminEditMode = false }: JudgeScoringFormProps) {
 	const topRef = useRef<HTMLDivElement>(null)
 	const autoSyncInProgressRef = useRef(false)
+	const uploadChainRef = useRef<Promise<unknown>>(Promise.resolve())
 	const { criteria, scores: existingScores } = useMemo(() => migrateLegacyDirectRating(rawCriteria, rawExistingScores, directRatingConfig), [rawCriteria, rawExistingScores, directRatingConfig])
 	
 	const [scores, setScores] = useState<InputScoreMatrix>(() => {
@@ -524,6 +525,15 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 		[token],
 	)
 
+	// D37 (Phase 6 batch 4): this page sends one save at a time, each queue upload and each direct save in turn, so an
+	// older save can no longer reach the server after a newer one of the same entry. A save waits at most for the one
+	// already on the wire (20 s at most).
+	const oneUploadAtATime = useCallback(<T,>(send: () => Promise<T>): Promise<T> => {
+		const run = uploadChainRef.current.then(send, send)
+		uploadChainRef.current = run.catch(() => undefined)
+		return run
+	}, [])
+
 	const syncQueuedUploads = useCallback(
 		async (showSuccessMessage = false): Promise<void> => {
 			if (autoSyncInProgressRef.current) {
@@ -551,9 +561,23 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 			let keptMessage: string | null = null
 
 			try {
-				for (const pendingUpload of pendingUploads) {
+				for (const listedUpload of pendingUploads) {
+					// D37: in turn with every other save of this page, and as stored just before it goes: a direct save may have
+					// replaced it (then it is gone) while an earlier upload was on the wire.
+					const step = await oneUploadAtATime(async () => {
+						const entry = freshQueuedUpload(listedUpload.id)
+						if (!entry) return null
+						try {
+							return { entry, responseBody: await submitPayload(entry.payload) }
+						} catch (error) {
+							return { entry, error }
+						}
+					})
+					if (!step) continue
+					const pendingUpload = step.entry
 					try {
-						const responseBody = await submitPayload(pendingUpload.payload)
+						if ('error' in step) throw step.error
+						const responseBody = step.responseBody
 						removeQueuedScoreUpload(pendingUpload.id, pendingUpload.queuedAt)
 						removedCount += 1
 						confirmSavedScores(pendingUpload.contestantId, pendingUpload.payload, false, pendingUpload.queuedAt)
@@ -614,7 +638,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 				setSuccessMessage(`Auto-uploaded ${syncedCount} pending ${syncedCount === 1 ? 'entry' : 'entries'}.`)
 			}
 		},
-		[confirmSavedScores, markContestantsAsSaved, refreshQueuedUploads, scheduleDraftWrite, submitPayload, token],
+		[confirmSavedScores, markContestantsAsSaved, oneUploadAtATime, refreshQueuedUploads, scheduleDraftWrite, submitPayload, token],
 	)
 
 	useEffect(() => {
@@ -746,15 +770,20 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 
 		// D48 (Phase 6 batch 4): only the cells changed since this page last loaded or saved the entry (and the cells that
 		// do not apply, as 0), so a page loaded earlier no longer puts back what it loaded over a later save made elsewhere.
+		// D37: a save of this entry still queued here may reach the server first (its upload may be on the wire): this save
+		// also carries every cell and the details that one sent, so it replaces it in any order. Once this one is stored,
+		// that queued save is removed, but not a newer one queued meanwhile (another tab).
+		const queuedId = queuedScoreUploadId(token, activeContestant.id)
+		const queuedBefore = freshQueuedUpload(queuedId)
 		const baseline = baselinesRef.current[activeContestant.id]
-		const changes = buildContestantChanges(activeContestant, criteria, rawCriteria, scores, baseline?.inputs)
-		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, { [activeContestant.id]: changes }, contestantDetails, baseline?.details)
+		const changes = buildContestantChanges(activeContestant, criteria, rawCriteria, scores, baseline?.inputs, new Set(Object.keys(queuedBefore?.payload.scores[activeContestant.id] ?? {})))
+		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, { [activeContestant.id]: changes }, contestantDetails, baseline?.details, queuedBefore?.payload.contestantDetails?.[activeContestant.id] !== undefined)
 		const currentName = activeContestant.name
 		const nextIndex = advanceTarget(activeContestantIndex, contestants.length, adminEditMode)
 
 		try {
-			const responseBody = await submitPayload(requestPayload)
-			removeQueuedScoreUpload(queuedScoreUploadId(token, activeContestant.id))
+			const responseBody = await oneUploadAtATime(() => submitPayload(requestPayload))
+			if (queuedBefore) removeQueuedScoreUpload(queuedId, queuedBefore.queuedAt)
 			confirmSavedScores(activeContestant.id, requestPayload, true)
 			refreshQueuedUploads()
 

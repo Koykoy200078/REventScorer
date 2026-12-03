@@ -184,6 +184,14 @@ export function upsertQueuedScoreUpload(upload: QueuedScoreUpload): void {
 }
 
 /**
+ * D37 (Phase 6 batch 4): the queued save with this id as stored now, or undefined when it is gone. The page reads an
+ * entry again just before it sends it: a direct save (or another tab) may have replaced or removed it meanwhile.
+ */
+export function freshQueuedUpload(uploadId: string): QueuedScoreUpload | undefined {
+	return readQueuedScoreUploads().find((entry) => entry.id === uploadId)
+}
+
+/**
  * Removes a queued save. With `expectedQueuedAt` (the sync passes the queue time of the save it uploaded), only while
  * the item still holds that save: one queued again meanwhile is newer and stays (D29).
  */

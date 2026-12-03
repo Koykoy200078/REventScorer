@@ -66,8 +66,10 @@ export function buildContestantRow(contestant: EventContestant, criteria: EventC
  * apply to the contestant (0, as before, so a score stored there is cleared), and every other cell whose value differs
  * from `baselineInputs` (what the page last loaded or saved; a cell it never saw counts as 0). With no baseline, the
  * whole row. A legacy 3-field event's summed interview key is part of the row, so it goes whenever its sum changed.
+ * `alwaysSend` (D37): the cells a save of the entry still queued on this device sent; that save may land first, so
+ * these go too, whatever their value, and this save replaces it in any order.
  */
-export function buildContestantChanges(contestant: EventContestant, criteria: EventCriterion[], rawCriteria: EventCriterion[], scores: InputScoreMatrix, baselineInputs: Record<string, number> | undefined): Record<string, number> {
+export function buildContestantChanges(contestant: EventContestant, criteria: EventCriterion[], rawCriteria: EventCriterion[], scores: InputScoreMatrix, baselineInputs: Record<string, number> | undefined, alwaysSend: ReadonlySet<string> = new Set()): Record<string, number> {
 	const row = buildContestantRow(contestant, criteria, rawCriteria, scores)
 	if (!baselineInputs) return row
 
@@ -81,7 +83,7 @@ export function buildContestantChanges(contestant: EventContestant, criteria: Ev
 
 	const changes: Record<string, number> = {}
 	for (const [cellId, value] of Object.entries(row)) {
-		if (notApplicable.has(cellId) || value !== Number(baselineInputs[cellId] ?? 0)) changes[cellId] = value
+		if (notApplicable.has(cellId) || alwaysSend.has(cellId) || value !== Number(baselineInputs[cellId] ?? 0)) changes[cellId] = value
 	}
 	return changes
 }
@@ -105,13 +107,15 @@ export function buildScorePayload(contestants: EventContestant[], criteria: Even
  *
  * D48 (Phase 6 batch 4): with a baseline, the details go only when they differ from it (trimmed), and then all of them,
  * as the server replaces them together; the same details are not sent, so details saved since on another device stay.
+ * `detailsQueued` (D37): a save of the entry still queued on this device sent details; that save may land first, so
+ * this one sends its details too, whatever they are (an empty object clears them).
  */
-export function buildSaveRequest(contestantId: string, scores: ScoreMatrix, contestantDetails: InputContestantDetailsMap, baselineDetails?: InputContestantDetailsMap[string]): SubmitScoresRequestBody {
+export function buildSaveRequest(contestantId: string, scores: ScoreMatrix, contestantDetails: InputContestantDetailsMap, baselineDetails?: InputContestantDetailsMap[string], detailsQueued = false): SubmitScoresRequestBody {
 	const details = contestantDetails[contestantId]
 	const sent = details ? contestantDetailsPayload(details) : undefined
 	const before = baselineDetails ? contestantDetailsPayload(baselineDetails) : undefined
 	const changed = sent !== undefined && before !== undefined && DETAIL_KEYS.some((key) => (sent[key] ?? '') !== (before[key] ?? ''))
-	const sendDetails = sent !== undefined && (before === undefined ? Object.keys(sent).length > 0 : changed)
+	const sendDetails = sent !== undefined && (detailsQueued || (before === undefined ? Object.keys(sent).length > 0 : changed))
 
 	return {
 		scores: { [contestantId]: scores[contestantId] ?? {} },
