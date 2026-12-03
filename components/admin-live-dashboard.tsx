@@ -35,7 +35,7 @@ import { podiumPlaces } from '@/lib/admin/podium'
 import { buildProgramAssignmentsFromEvent, type ProgramLabel, resolveProgramLabel } from '@/lib/admin/program'
 import { type AdminTab, parseAdminTabParam, searchForTab } from '@/lib/admin/tabs'
 import { answerError, readJsonObject } from '@/lib/read-json'
-import { ADMIN_SAVE_AUTO_SYNC_INTERVAL_MS, AdminSaveError, type AdminSaveRequestBody, isJudgeAssignmentQueuedAction, isProgramAssignmentQueuedAction, isRecord, listQueuedAdminSaveActionsForEvent, type QueuedAdminSaveAction, queuedAdminSaveActionId, type QueuedAdminSaveKind, queuedAdminSaveKindLabel, queuedAdminSavesReplacedBy, removeQueuedAdminSaveAction, removeReplacedAdminSaves, shouldQueueAdminSave, upsertQueuedAdminSaveAction } from '@/lib/admin/queue'
+import { ADMIN_SAVE_AUTO_SYNC_INTERVAL_MS, ADMIN_SAVE_TIMEOUT_MS, AdminSaveError, freshQueuedAdminSaveAction, type AdminSaveRequestBody, isJudgeAssignmentQueuedAction, isProgramAssignmentQueuedAction, isRecord, listQueuedAdminSaveActionsForEvent, type QueuedAdminSaveAction, queuedAdminSaveActionId, type QueuedAdminSaveKind, queuedAdminSaveKindLabel, queuedAdminSavesReplacedBy, removeQueuedAdminSaveAction, removeReplacedAdminSaves, shouldQueueAdminSave, upsertQueuedAdminSaveAction } from '@/lib/admin/queue'
 import { entryStatus, judgeProgress } from '@/lib/admin/status'
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
 import { shouldKeepQueued } from '@/lib/save-retry'
@@ -155,6 +155,8 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 	}, [])
 	const signInNeeded = useRef(false)
 	const adminAutoSyncInFlight = useRef(false)
+	// D79: every admin save of this page goes through one chain (oneAdminSaveAtATime).
+	const adminSaveChainRef = useRef<Promise<unknown>>(Promise.resolve())
 
 	const useWeightedScores = Boolean(compiled.hasWeightedScores)
 	const isDirectRatingEvent = Boolean(event.directRatingConfig)
@@ -370,10 +372,13 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 
 	const patchAdminEvent = useCallback(
 		async (requestBody: AdminSaveRequestBody, targetEventId = event.id): Promise<AdminEventResponse> => {
+			// D79: a save that gets no answer within 20 s gives up and is kept (shouldQueueAdminSave); the server gives up
+			// within 15 s (B88) and never lands a save later, so the next one never waits longer than this.
 			const response = await fetch(`/api/eventscorer/admin/events/${targetEventId}`, {
 				method: 'PATCH',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(requestBody),
+				signal: AbortSignal.timeout(ADMIN_SAVE_TIMEOUT_MS),
 			})
 
 			let responseBody: unknown = null
@@ -396,6 +401,15 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 		},
 		[event.id],
 	)
+
+	// D79 (Phase 6): this page sends one admin save at a time, each queue upload and each direct save (Program, Edit
+	// Judge, the editor) in turn, so an older save can no longer reach the server after a newer one of the same item. A
+	// save waits at most for the one already on the wire (ADMIN_SAVE_TIMEOUT_MS).
+	const oneAdminSaveAtATime = useCallback(<T,>(send: () => Promise<T>): Promise<T> => {
+		const run = adminSaveChainRef.current.then(send, send)
+		adminSaveChainRef.current = run.catch(() => undefined)
+		return run
+	}, [])
 
 	const refreshQueuedAdminSaves = useCallback(() => {
 		const queued = listQueuedAdminSaveActionsForEvent(event.id)
@@ -461,9 +475,23 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 			let needsSignIn = false
 
 			try {
-				for (const pendingSave of pendingSaves) {
+				for (const listedSave of pendingSaves) {
+					// D79: in turn with every other admin save of this page, and as stored just before it goes: a direct save
+					// may have replaced it (then it is gone) while an earlier upload was on the wire.
+					const step = await oneAdminSaveAtATime(async () => {
+						const entry = freshQueuedAdminSaveAction(listedSave.id)
+						if (!entry) return null
+						try {
+							return { entry, responseBody: await patchAdminEvent(entry.requestBody, entry.eventId) }
+						} catch (error) {
+							return { entry, error }
+						}
+					})
+					if (!step) continue
+					const pendingSave = step.entry
 					try {
-						const responseBody = await patchAdminEvent(pendingSave.requestBody, pendingSave.eventId)
+						if ('error' in step) throw step.error
+						const responseBody = step.responseBody
 						// D79: only while the item still holds this save; one queued again meanwhile (another tab) goes later.
 						removeQueuedAdminSaveAction(pendingSave.id, pendingSave.queuedAt)
 						syncedCount += 1
@@ -528,7 +556,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 				askToUnlock('Uploading the queued changes needs the update password.', { kind: 'queue' })
 			}
 		},
-		[askToUnlock, event.id, patchAdminEvent, refreshQueuedAdminSaves],
+		[askToUnlock, event.id, oneAdminSaveAtATime, patchAdminEvent, refreshQueuedAdminSaves],
 	)
 
 	useEffect(() => {
@@ -601,7 +629,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 			const replaced = queuedAdminSavesReplacedBy(event.id, requestBody)
 
 			try {
-				const responseBody = await patchAdminEvent(requestBody)
+				const responseBody = await oneAdminSaveAtATime(() => patchAdminEvent(requestBody))
 				removeReplacedAdminSaves(replaced)
 				refreshQueuedAdminSaves()
 
@@ -641,7 +669,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 				setIsSavingProgramAssignments(false)
 			}
 		},
-		[askToUnlock, contestantsById, event.id, patchAdminEvent, refreshQueuedAdminSaves, syncQueuedAdminSaves, takeBackProgramChanges],
+		[askToUnlock, contestantsById, event.id, oneAdminSaveAtATime, patchAdminEvent, refreshQueuedAdminSaves, syncQueuedAdminSaves, takeBackProgramChanges],
 	)
 
 	const setProgramForAllContestants = useCallback(
@@ -781,7 +809,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 			const replaced = queuedAdminSavesReplacedBy(event.id, requestBody)
 
 			try {
-				const responseBody = await patchAdminEvent(requestBody)
+				const responseBody = await oneAdminSaveAtATime(() => patchAdminEvent(requestBody))
 				removeReplacedAdminSaves(replaced)
 				refreshQueuedAdminSaves()
 
@@ -820,7 +848,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 				setSavingJudgeAssignmentForContestantId(null)
 			}
 		},
-		[askToUnlock, closeJudgeSwap, contestantsById, event, judgeAssignmentDrafts, patchAdminEvent, refreshQueuedAdminSaves, syncQueuedAdminSaves],
+		[askToUnlock, closeJudgeSwap, contestantsById, event, judgeAssignmentDrafts, oneAdminSaveAtATime, patchAdminEvent, refreshQueuedAdminSaves, syncQueuedAdminSaves],
 	)
 
 	const loadEventEditorFromCurrentEvent = useCallback(() => {
@@ -896,7 +924,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 		const replaced = queuedAdminSavesReplacedBy(event.id, requestBody)
 
 		try {
-			const responseBody = await patchAdminEvent(requestBody)
+			const responseBody = await oneAdminSaveAtATime(() => patchAdminEvent(requestBody))
 			removeReplacedAdminSaves(replaced)
 			refreshQueuedAdminSaves()
 
@@ -940,7 +968,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 		} finally {
 			setIsSavingEventEditor(false)
 		}
-	}, [askToUnlock, editorBaseVersion, event, eventEditorDraft, patchAdminEvent, refreshQueuedAdminSaves, syncQueuedAdminSaves])
+	}, [askToUnlock, editorBaseVersion, event, eventEditorDraft, oneAdminSaveAtATime, patchAdminEvent, refreshQueuedAdminSaves, syncQueuedAdminSaves])
 
 	// B56 (owner 2026-11-26): a save that takes a judge off an entry they scored drops that score, as Edit Judge does,
 	// so Save first names those judges and entries and asks. The sign-in retry and the queue save as asked before.

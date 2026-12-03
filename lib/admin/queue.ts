@@ -37,6 +37,9 @@ export const QUEUED_ADMIN_SAVES_STORAGE_KEY = 'eventscorer:queued-admin-saves:v1
 
 export const ADMIN_SAVE_AUTO_SYNC_INTERVAL_MS = 15_000
 
+/** D79: how long an admin save waits for its answer before it gives up and is kept (the server's own limit is 15 s, B88). */
+export const ADMIN_SAVE_TIMEOUT_MS = 20_000
+
 // D79: the queue time an entry stored without one reads as (always the same, so its upload can remove it).
 const UNKNOWN_QUEUED_AT = '1970-01-01T00:00:00.000Z'
 
@@ -271,6 +274,11 @@ export function shouldQueueAdminSave(error: unknown): boolean {
 	}
 
 	if (error instanceof TypeError) {
+		return true
+	}
+
+	// D79: no answer within ADMIN_SAVE_TIMEOUT_MS; the server gave up on it by then, or holds it already.
+	if (error instanceof DOMException && error.name === 'TimeoutError') {
 		return true
 	}
 
