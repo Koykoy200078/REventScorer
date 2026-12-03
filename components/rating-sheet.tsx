@@ -6,6 +6,7 @@ import { useSearchParams } from 'next/navigation'
 import { buildDirectRatingCriteriaFromConfig, DIRECT_RATING_TRACK_STRAND_OPTION_GROUPS, normalizeDirectRatingConfig, withLoadedSubCriterionIds } from '@/lib/direct-rating-config'
 import { DEFAULT_RUBRIC_LEGEND } from '@/lib/rubric-legend'
 import { scoresDroppedByEditorSave } from '@/lib/admin/judges'
+import { nameProblems, nameRefusal } from '@/lib/admin/name-check'
 import { scoresAboveNewMaximum, type ScoreAboveNewMaximum } from '@/lib/admin/lowered-max'
 import { LoweredMaximumList } from '@/components/admin/lowered-max-list'
 import { afterRemovingEntry, assignmentFromSlots, planUpdate, rangeTextFor, type Assignment } from '@/lib/rating-sheet/assignments'
@@ -591,6 +592,19 @@ export function RatingSheet() {
 			setIsPasswordModalOpen(true)
 			return
 		}
+		// Phase 6 batch 3 (D59, D41; owner 2026-12-03): a cleared or repeated judge or applicant name refuses the save and
+		// names the rows. The sheet dropped such rows before sending, so an Update deleted that applicant (its slot and every
+		// rating) or that judge (their link). Empty rows the event never had are still skipped.
+		const savedEvent = editEventId ? loadedEvent?.event : undefined
+		const nameIssues = [
+			...nameProblems('Judge', judges, new Map((savedEvent?.judges ?? []).map((judge) => [judge.id, judge.name])), 'skip'),
+			...nameProblems('Applicant', entries, new Map((savedEvent?.contestants ?? []).map((contestant) => [contestant.id, contestant.name])), 'skip'),
+		]
+		if (nameIssues.length > 0) {
+			setError(nameRefusal(nameIssues))
+			setTimeout(() => errorRef.current?.scrollIntoView({ behavior: 'smooth' }), 100)
+			return
+		}
 		setIsSaving(true)
 
 		const contestants = buildContestantsPayload(entries)
@@ -1143,7 +1157,7 @@ export function RatingSheet() {
 
 				<p className={cx(HELP, 'mt-4')}>Rows are used to build the contestant list when publishing. Optional NOAT values are admin-only and display as read-only on the judge side.</p>
 
-				{error ? <div ref={errorRef} className={cx(ERROR_BOX, 'mt-4')}>{error}</div> : <div ref={errorRef} />}
+				{error ? <div ref={errorRef} role='alert' className={cx(ERROR_BOX, 'mt-4')}>{error}</div> : <div ref={errorRef} />}
 
 				<div className='mt-4 flex flex-wrap items-center gap-3'>
 					<button
