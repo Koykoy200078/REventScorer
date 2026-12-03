@@ -753,6 +753,9 @@ export function RatingSheet() {
 				const ev = responseData.event
 				// D28: the next Update is made from this saved version.
 				setLoadedVersion(typeof ev?.definitionVersion === 'string' ? ev.definitionVersion : undefined)
+				// Phase 6 final review: the next Update checks names against the event as saved now, so a row this Update added
+				// and the admin then clears is refused, not taken for a new empty row and deleted.
+				if (ev) setLoadedEvent({ event: ev, judgeBreakdown: responseData.compiled?.judgeBreakdown ?? [] })
 				setCreated({
 					eventId: editEventId,
 					adminUrl: `${origin}/admin/${editEventId}`,
