@@ -34,6 +34,7 @@ import { observationsLog, remarkItems } from '@/lib/admin/observations-log'
 import { podiumPlaces } from '@/lib/admin/podium'
 import { buildProgramAssignmentsFromEvent, type ProgramLabel, resolveProgramLabel } from '@/lib/admin/program'
 import { type AdminTab, parseAdminTabParam, searchForTab } from '@/lib/admin/tabs'
+import { answerError, readJsonObject } from '@/lib/read-json'
 import { ADMIN_SAVE_AUTO_SYNC_INTERVAL_MS, AdminSaveError, type AdminSaveRequestBody, isJudgeAssignmentQueuedAction, isProgramAssignmentQueuedAction, isRecord, listQueuedAdminSaveActionsForEvent, type QueuedAdminSaveAction, queuedAdminSaveActionId, type QueuedAdminSaveKind, queuedAdminSaveKindLabel, removeQueuedAdminSaveAction, shouldQueueAdminSave, upsertQueuedAdminSaveAction } from '@/lib/admin/queue'
 import { entryStatus, judgeProgress } from '@/lib/admin/status'
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
@@ -347,11 +348,12 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 						cache: 'no-store',
 					})
 
-					const responseBody = (await response.json()) as AdminEventResponse
-
-					if (!response.ok) {
-						throw new Error(responseBody.error ?? 'Unable to refresh results.')
+					// B88 (Phase 6 batch 4): an answer that is not JSON names its status, not a raw parse error.
+					const body = await readJsonObject(response)
+					if (!response.ok || !body) {
+						throw new Error(answerError(response.status, body, 'Unable to refresh results.'))
 					}
+					const responseBody = body as unknown as AdminEventResponse
 
 					setEvent(responseBody.event)
 					setCompiled(responseBody.compiled)
@@ -822,8 +824,9 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 	const openEditorUnlocked = useCallback(async () => {
 		try {
 			const response = await fetch(`/api/eventscorer/admin/events/${event.id}`, { cache: 'no-store' })
-			const responseBody = (await response.json()) as AdminEventResponse
-			if (!response.ok) throw new Error(responseBody.error ?? 'Unable to load the event.')
+			const body = await readJsonObject(response)
+			if (!response.ok || !body) throw new Error(answerError(response.status, body, 'Unable to load the event.'))
+			const responseBody = body as unknown as AdminEventResponse
 			setEvent(responseBody.event)
 			setCompiled(responseBody.compiled)
 			setJudgeLinksLocked(responseBody.judgeLinksLocked === true)
@@ -851,13 +854,18 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 	const requestEditor = useCallback(async () => {
 		try {
 			const response = await fetch(`/api/eventscorer/admin/events/${event.id}`, { cache: 'no-store' })
-			const responseBody = (await response.json()) as AdminEventResponse
+			const responseBody = await readJsonObject(response)
+			// B88 (Phase 6 batch 4): a server failure, or an answer that cannot be read, is said: the password would not help.
+			if (response.status >= 500 || !responseBody) {
+				setRefreshError(answerError(response.status, responseBody, 'Unable to load the event.'))
+				return
+			}
 			if (response.ok && responseBody.judgeLinksLocked !== true) {
 				await openEditorUnlocked()
 				return
 			}
 		} catch {
-			// Asking for the password below is the safe answer to any failure.
+			// A network failure: asking for the password below is the safe answer, as before.
 		}
 		askToUnlock('Editing the published event needs the update password.', { kind: 'open-editor' })
 	}, [event.id, openEditorUnlocked, askToUnlock])

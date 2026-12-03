@@ -14,6 +14,7 @@ import LeaveGuard, { useFormChanges } from '@/components/leave-guard'
 import { buttonClassName } from '@/components/ui/button'
 import { BODY, BOX, BOX_SKY, CELL_LABEL, CHECKBOX, CHIP_EMERALD, ENTRY_TYPE_GROUP, ENTRY_TYPE_INDIVIDUAL, ERROR_BOX, EYEBROW, FIELD, H1, H2, H3, HELP, LABEL, LABEL_SM, LEDE, LINK, NOTE_BOX, OPTION_CHIP, PANEL, PANEL_SKY, TABLE_CAPTION, TABLE_DIVIDE, TABLE_HEAD, TABLE_ROW, TABLE_SHELL, VALUE, WELL } from '@/components/ui/form-styles'
 import { onPageOrigin } from '@/lib/create/page-origin'
+import { answerError, readJsonObject } from '@/lib/read-json'
 import { cx } from '@/lib/ui/cx'
 
 type ContestantDraft = {
@@ -613,7 +614,9 @@ export function CreateScorerForm() {
 				body: JSON.stringify(payload),
 			})
 
-			const responseData = (await response.json()) as CreateEventResponse & { error?: string }
+			// B88 (Phase 6 batch 4): an answer that is not JSON (a plain "Internal Server Error") no longer shows as a raw
+			// "Unexpected token ..." error.
+			const body = await readJsonObject(response)
 
 			if (response.status === 401) {
 				pendingPublishRef.current = payload
@@ -621,9 +624,13 @@ export function CreateScorerForm() {
 				return
 			}
 
-			if (!response.ok) {
-				throw new Error(responseData.error ?? 'Unable to create scorer event.')
+			if (!response.ok || !body) {
+				const message = answerError(response.status, body, 'Unable to create scorer event.')
+				// A server failure or an answer that could not be read may come after the event was created.
+				const outcomeUnknown = response.status >= 500 || !body
+				throw new Error(outcomeUnknown ? `${message} The event may have been created anyway: check the event list before creating it again.` : message)
 			}
+			const responseData = body as unknown as CreateEventResponse
 
 			setCreated(typeof window !== 'undefined' ? onPageOrigin(responseData, window.location.origin) : responseData)
 			formChanges.markUnchanged()

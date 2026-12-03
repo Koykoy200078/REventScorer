@@ -16,6 +16,7 @@ import Dialog from '@/components/ui/dialog'
 import LeaveGuard, { useFormChanges } from '@/components/leave-guard'
 import { BODY_SM, BOX, BOX_SKY, CHECKBOX, CHIP_EMERALD, CHIP_NEUTRAL, CHIP_SKY_XS, DIALOG_TEXT, ERROR_BOX, ERROR_TEXT, EYEBROW, FIELD, FIELD_MONO, FIELD_STRONG, GROUP_BOX, H1, H2, H3, HELP, LABEL, LABEL_SM, LEDE, LINK, LIST_BOX, OPTION_ROW, PANEL, PANEL_SKY, TABLE_SHELL, TBODY_ROW, TEXT_EMERALD, TEXT_MUTED, THEAD_ROW, TH_FIRST, TH_LAST, TOGGLE_ON, WELL, WELL_SKY } from '@/components/ui/form-styles'
 import { onPageOrigin } from '@/lib/create/page-origin'
+import { answerError, readJsonObject } from '@/lib/read-json'
 import { cx } from '@/lib/ui/cx'
 
 type JudgeDraft = {
@@ -736,7 +737,9 @@ export function RatingSheet() {
 				body: JSON.stringify(requestBody),
 			})
 
-			const responseData = await response.json()
+			// B88 (Phase 6 batch 4): an answer that is not JSON (a plain "Internal Server Error") no longer shows as a raw
+			// "Unexpected token ..." error.
+			const body = await readJsonObject(response)
 
 			if (response.status === 401) {
 				setPasswordPurpose('publish')
@@ -744,9 +747,14 @@ export function RatingSheet() {
 				return
 			}
 
-			if (!response.ok) {
-				throw new Error(responseData.error ?? 'Unable to publish rating sheet.')
+			if (!response.ok || !body) {
+				const message = answerError(response.status, body, 'Unable to publish rating sheet.')
+				// A server failure or an answer that could not be read may come after the sheet was saved.
+				const outcomeUnknown = response.status >= 500 || !body
+				const note = editEventId ? 'Reload the sheet to see whether the update was saved.' : 'The event may have been created anyway: check the event list before creating it again.'
+				throw new Error(outcomeUnknown ? `${message} ${note}` : message)
 			}
+			const responseData = body as { event?: EventScorer; compiled?: { judgeBreakdown?: JudgeBreakdown[] } }
 
 			if (editEventId) {
 				const origin = window.location.origin
@@ -762,12 +770,13 @@ export function RatingSheet() {
 					judgeLinks: (ev?.judges || []).map((j: any) => ({
 						judgeId: j.id,
 						judgeName: j.name,
+						token: j.token,
 						url: `${origin}/judge/${j.token}`
 					}))
 				})
 			} else {
 				// LAN names: a new sheet's links use this page's address (scorer.local), as the Create form's do.
-				setCreated(onPageOrigin(responseData as CreateEventApiResponse, window.location.origin))
+				setCreated(onPageOrigin(body as unknown as CreateEventApiResponse, window.location.origin))
 			}
 			
 			setPublishedAt(new Date().toISOString())
