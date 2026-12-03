@@ -29,7 +29,7 @@ import type { ContestantDraft } from '@/lib/judge/draft-store'
 import { migrateLegacyDirectRating } from '@/lib/judge/legacy-direct'
 import { buildInputContestantDetails, buildInputMatrix, detectInitiallyScoredContestants, hasPositiveDraftScore } from '@/lib/judge/matrix'
 import type { InputContestantDetailsMap, InputScoreMatrix } from '@/lib/judge/matrix'
-import { buildContestantRow, buildSaveRequest, buildScorePayload } from '@/lib/judge/payload'
+import { buildContestantChanges, buildContestantRow, buildSaveRequest } from '@/lib/judge/payload'
 import { remarkHint } from '@/lib/judge/remark'
 import { batchFillRow, batchScope, countEntered, resetConfirmText, resetRow } from '@/lib/judge/presets'
 import type { BatchPercent } from '@/lib/judge/presets'
@@ -744,8 +744,11 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 		setError(null)
 		setSuccessMessage(null)
 
-		const payload = buildScorePayload(contestants, criteria, rawCriteria, scores)
-		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, payload, contestantDetails, baselinesRef.current[activeContestant.id]?.details)
+		// D48 (Phase 6 batch 4): only the cells changed since this page last loaded or saved the entry (and the cells that
+		// do not apply, as 0), so a page loaded earlier no longer puts back what it loaded over a later save made elsewhere.
+		const baseline = baselinesRef.current[activeContestant.id]
+		const changes = buildContestantChanges(activeContestant, criteria, rawCriteria, scores, baseline?.inputs)
+		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, { [activeContestant.id]: changes }, contestantDetails, baseline?.details)
 		const currentName = activeContestant.name
 		const nextIndex = advanceTarget(activeContestantIndex, contestants.length, adminEditMode)
 

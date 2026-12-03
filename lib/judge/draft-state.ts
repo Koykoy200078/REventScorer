@@ -189,7 +189,8 @@ export function savedFormRow(criteria: EventCriterion[], saved: ContestantBaseli
 export function queuedRowToShow(criteria: EventCriterion[], contestant: EventContestant, uploads: readonly QueuedScoreUpload[], baseline: ContestantBaseline | undefined, lockedSubCriterionIds: ReadonlySet<string> = new Set()): Pick<ContestantDraft, 'values' | 'details'> | null {
 	const upload = uploads.find((entry) => entry.contestantId === contestant.id)
 	if (!upload) return null
-	const sent = upload.payload.scores[contestant.id] ?? {}
+	// D48 (Phase 6 batch 4): a save sends only the cells changed on its page; the others show as the server holds them.
+	const sent = { ...baseline?.inputs, ...upload.payload.scores[contestant.id] }
 	const values: Record<string, string> = {}
 	for (const criterion of criteria) {
 		for (const subCriterion of criterion.subCriteria) {
@@ -278,11 +279,14 @@ export function draftValues(criteria: EventCriterion[], values: Record<string, s
  * some; otherwise it keeps the old ones.
  */
 export function baselineAfterSave(rawCriteria: EventCriterion[], directRatingConfig: DirectRatingConfig | undefined, contestantId: string, payload: { scores: ScoreMatrix; contestantDetails?: JudgeContestantDetailsMap }, previous: ContestantBaseline | undefined): ContestantBaseline {
+	// D48 (Phase 6 batch 4): a save sends only the cells changed on its page, and the server keeps the others; so the
+	// cells it did not send stay as the previous baseline had them.
 	const sent = payload.scores[contestantId] ?? {}
+	const merged: Record<string, number> = { ...previous?.inputs, ...sent }
 	const kept: Record<string, number> = {}
 	for (const criterion of rawCriteria) {
 		for (const subCriterion of criterion.subCriteria) {
-			const value = sentScore(Number(sent[subCriterion.id] ?? 0))
+			const value = sentScore(Number(merged[subCriterion.id] ?? 0))
 			if (value > 0) kept[subCriterion.id] = value
 		}
 	}
@@ -290,7 +294,7 @@ export function baselineAfterSave(rawCriteria: EventCriterion[], directRatingCon
 	const sentDetails = payload.contestantDetails?.[contestantId]
 	return {
 		scores: migrateLegacyDirectRating(rawCriteria, { [contestantId]: kept }, directRatingConfig).scores?.[contestantId] ?? kept,
-		inputs: { ...sent },
+		inputs: merged,
 		details: sentDetails ? restoredDetails(undefined, sentDetails) : { ...emptyDetails(), ...previous?.details },
 	}
 }

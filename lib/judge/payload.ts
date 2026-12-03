@@ -5,6 +5,8 @@ import type { SubmitScoresRequestBody } from '@/lib/judge/score-queue'
 import { parseAndClampScore, round } from '@/lib/judge/score-input'
 import type { EventContestant, EventCriterion, ScoreMatrix } from '@/lib/types'
 
+const DETAIL_KEYS = ['strand', 'remark', 'additionalInfo'] as const
+
 /**
  * The judge save's payload, moved verbatim out of submitScores (components/judge-scoring-form.tsx,
  * Stage 5 Task 5 Step 3). `criteria` are the migrated criteria the form scores, `rawCriteria` the
@@ -57,6 +59,33 @@ export function buildContestantRow(contestant: EventContestant, criteria: EventC
 	return row
 }
 
+/**
+ * D48 (Phase 6 batch 4; owner 2026-12-03: "Merge per cell"): the cells of a contestant's row that a save sends. The
+ * server merges a save cell by cell (D39), so a page loaded earlier that re-saves an entry must not send the cells it
+ * did not change: they would put back what it loaded over a later save made elsewhere. Kept: every cell that does not
+ * apply to the contestant (0, as before, so a score stored there is cleared), and every other cell whose value differs
+ * from `baselineInputs` (what the page last loaded or saved; a cell it never saw counts as 0). With no baseline, the
+ * whole row. A legacy 3-field event's summed interview key is part of the row, so it goes whenever its sum changed.
+ */
+export function buildContestantChanges(contestant: EventContestant, criteria: EventCriterion[], rawCriteria: EventCriterion[], scores: InputScoreMatrix, baselineInputs: Record<string, number> | undefined): Record<string, number> {
+	const row = buildContestantRow(contestant, criteria, rawCriteria, scores)
+	if (!baselineInputs) return row
+
+	const notApplicable = new Set<string>()
+	for (const criterion of criteria) {
+		const applicable = new Set(applicableSubCriteriaForContestant(criterion, contestant).map((subCriterion) => subCriterion.id))
+		for (const subCriterion of criterion.subCriteria) {
+			if (!applicable.has(subCriterion.id)) notApplicable.add(subCriterion.id)
+		}
+	}
+
+	const changes: Record<string, number> = {}
+	for (const [cellId, value] of Object.entries(row)) {
+		if (notApplicable.has(cellId) || value !== Number(baselineInputs[cellId] ?? 0)) changes[cellId] = value
+	}
+	return changes
+}
+
 /** Every contestant's row, in roster order: the `scores` of the save's body. */
 export function buildScorePayload(contestants: EventContestant[], criteria: EventCriterion[], rawCriteria: EventCriterion[], scores: InputScoreMatrix): ScoreMatrix {
 	const payload: ScoreMatrix = {}
@@ -73,12 +102,16 @@ export function buildScorePayload(contestants: EventContestant[], criteria: Even
  * details go along when there are any, or as an empty object when the judge cleared details that had something at
  * the last save or load (`baselineDetails`, D34). A form that was and is empty sends none, so the stored details
  * are kept (B45): a page open on another device cannot wipe details saved there.
+ *
+ * D48 (Phase 6 batch 4): with a baseline, the details go only when they differ from it (trimmed), and then all of them,
+ * as the server replaces them together; the same details are not sent, so details saved since on another device stay.
  */
 export function buildSaveRequest(contestantId: string, scores: ScoreMatrix, contestantDetails: InputContestantDetailsMap, baselineDetails?: InputContestantDetailsMap[string]): SubmitScoresRequestBody {
 	const details = contestantDetails[contestantId]
 	const sent = details ? contestantDetailsPayload(details) : undefined
-	const hadDetails = baselineDetails ? Object.keys(contestantDetailsPayload(baselineDetails)).length > 0 : false
-	const sendDetails = sent !== undefined && (Object.keys(sent).length > 0 || hadDetails)
+	const before = baselineDetails ? contestantDetailsPayload(baselineDetails) : undefined
+	const changed = sent !== undefined && before !== undefined && DETAIL_KEYS.some((key) => (sent[key] ?? '') !== (before[key] ?? ''))
+	const sendDetails = sent !== undefined && (before === undefined ? Object.keys(sent).length > 0 : changed)
 
 	return {
 		scores: { [contestantId]: scores[contestantId] ?? {} },
