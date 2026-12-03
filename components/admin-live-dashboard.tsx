@@ -35,7 +35,7 @@ import { podiumPlaces } from '@/lib/admin/podium'
 import { buildProgramAssignmentsFromEvent, type ProgramLabel, resolveProgramLabel } from '@/lib/admin/program'
 import { type AdminTab, parseAdminTabParam, searchForTab } from '@/lib/admin/tabs'
 import { answerError, readJsonObject } from '@/lib/read-json'
-import { ADMIN_SAVE_AUTO_SYNC_INTERVAL_MS, AdminSaveError, type AdminSaveRequestBody, isJudgeAssignmentQueuedAction, isProgramAssignmentQueuedAction, isRecord, listQueuedAdminSaveActionsForEvent, type QueuedAdminSaveAction, queuedAdminSaveActionId, type QueuedAdminSaveKind, queuedAdminSaveKindLabel, removeQueuedAdminSaveAction, shouldQueueAdminSave, upsertQueuedAdminSaveAction } from '@/lib/admin/queue'
+import { ADMIN_SAVE_AUTO_SYNC_INTERVAL_MS, AdminSaveError, type AdminSaveRequestBody, isJudgeAssignmentQueuedAction, isProgramAssignmentQueuedAction, isRecord, listQueuedAdminSaveActionsForEvent, type QueuedAdminSaveAction, queuedAdminSaveActionId, type QueuedAdminSaveKind, queuedAdminSaveKindLabel, queuedAdminSavesReplacedBy, removeQueuedAdminSaveAction, removeReplacedAdminSaves, shouldQueueAdminSave, upsertQueuedAdminSaveAction } from '@/lib/admin/queue'
 import { entryStatus, judgeProgress } from '@/lib/admin/status'
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
 import { shouldKeepQueued } from '@/lib/save-retry'
@@ -596,9 +596,14 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 
 			setIsSavingProgramAssignments(true)
 			setRefreshError(null)
+			const requestBody = { programAssignments: assignments }
+			// D79: the queued changes of these entries as they stand now; once this save lands they are older, and dropped.
+			const replaced = queuedAdminSavesReplacedBy(event.id, requestBody)
 
 			try {
-				const responseBody = await patchAdminEvent({ programAssignments: assignments })
+				const responseBody = await patchAdminEvent(requestBody)
+				removeReplacedAdminSaves(replaced)
+				refreshQueuedAdminSaves()
 
 				setEvent(responseBody.event)
 				setCompiled(responseBody.compiled)
@@ -771,9 +776,14 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 
 			setSavingJudgeAssignmentForContestantId(contestantId)
 			setRefreshError(null)
+			const requestBody = { contestantId, judgeIds }
+			// D79: the queued change of this entry as it stands now; once this save lands it is older, and dropped.
+			const replaced = queuedAdminSavesReplacedBy(event.id, requestBody)
 
 			try {
-				const responseBody = await patchAdminEvent({ contestantId, judgeIds })
+				const responseBody = await patchAdminEvent(requestBody)
+				removeReplacedAdminSaves(replaced)
+				refreshQueuedAdminSaves()
 
 				setEvent(responseBody.event)
 				setCompiled(responseBody.compiled)
@@ -880,9 +890,15 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 		setEventEditorDraft(preparedEditor)
 
 		setIsSavingEventEditor(true)
+		const requestBody = { eventEditor: preparedEditor, ...(editorBaseVersion ? { baseVersion: editorBaseVersion } : {}) }
+		// D79: the editor's queued save as it stands now; once this save lands it is older (the server would refuse it, D28),
+		// and dropped.
+		const replaced = queuedAdminSavesReplacedBy(event.id, requestBody)
 
 		try {
-			const responseBody = await patchAdminEvent({ eventEditor: preparedEditor, ...(editorBaseVersion ? { baseVersion: editorBaseVersion } : {}) })
+			const responseBody = await patchAdminEvent(requestBody)
+			removeReplacedAdminSaves(replaced)
+			refreshQueuedAdminSaves()
 
 			setEvent(responseBody.event)
 			setCompiled(responseBody.compiled)

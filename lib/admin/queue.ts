@@ -232,6 +232,39 @@ export function removeQueuedAdminSaveAction(actionId: string, expectedQueuedAt?:
 	writeQueuedAdminSaveActions(nextQueue)
 }
 
+/** D79 (Phase 6): the ids of the queued saves a direct save of `body` replaces: its program entries, its judge entry, or
+ * the editor's entry. */
+export function queuedAdminSaveIdsFor(eventId: string, body: AdminSaveRequestBody): string[] {
+	if ('programAssignments' in body) return body.programAssignments.map((assignment) => queuedAdminSaveActionId(eventId, 'program-assignment', assignment.contestantId))
+	if ('eventEditor' in body) return [queuedAdminSaveActionId(eventId, 'event-editor')]
+	if ('judgeIds' in body) return [queuedAdminSaveActionId(eventId, 'judge-assignment', body.contestantId)]
+	return [queuedAdminSaveActionId(eventId, 'program-assignment', body.contestantId)]
+}
+
+/** A queued save a direct save replaces, as it was queued when the direct save was made. */
+export interface ReplacedAdminSave {
+	id: string
+	queuedAt: string
+}
+
+/**
+ * D79: a direct save that lands is newer than the queued saves of what it saves, as they stand when it is made; the sync
+ * would send them later and put the older values back. Taken before the save goes, so an entry queued while it is on
+ * its way (another tab) is newer and is not among them.
+ */
+export function queuedAdminSavesReplacedBy(eventId: string, body: AdminSaveRequestBody): ReplacedAdminSave[] {
+	const queue = readQueuedAdminSaveActions()
+	return queuedAdminSaveIdsFor(eventId, body).flatMap((id) => {
+		const entry = queue.find((candidate) => candidate.id === id)
+		return entry ? [{ id, queuedAt: entry.queuedAt }] : []
+	})
+}
+
+/** D79: drops the replaced queued saves once the direct save landed, each only while unchanged since it was taken. */
+export function removeReplacedAdminSaves(replaced: readonly ReplacedAdminSave[]): void {
+	for (const { id, queuedAt } of replaced) removeQueuedAdminSaveAction(id, queuedAt)
+}
+
 export function shouldQueueAdminSave(error: unknown): boolean {
 	if (typeof navigator !== 'undefined' && !navigator.onLine) {
 		return true
