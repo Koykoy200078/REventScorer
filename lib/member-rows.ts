@@ -52,13 +52,13 @@ function lookAlikeMemberIndex(name: string): number | null {
 
 /**
  * D63/B101 (owner 2026-12-04 "Leave them as written"): a row that already looks numbered: a member row, a row written
- * like one with another separator for any member ("Student 1 – X", "P2: X"), or a row led by a bare number ("1 – X",
- * "#2 – X"). A criterion with such a row is never expanded or prefixed per member: its rows stay as written, scored once
+ * like one with another separator for any member ("Student 1 – X", "P2: X"), or a row led by a bare number and a
+ * separator with a space after it ("1 – X", "#2 – X", "1: X", but not "5-minute pitch" or "10:30 session"). A criterion with such a row is never expanded or prefixed per member: its rows stay as written, scored once
  * per team.
  */
 export function looksNumberedRow(name: string): boolean {
 	const compacted = compact(name)
-	return isMemberRowName(compacted) || lookAlikeMemberIndex(compacted) !== null || /^#?\s?\d+\s?[-\u2013\u2014:]\s?\S/u.test(compacted)
+	return isMemberRowName(compacted) || lookAlikeMemberIndex(compacted) !== null || /^#?\s?\d+\s?[-\u2013\u2014:]\s\S/u.test(compacted)
 }
 
 /**
