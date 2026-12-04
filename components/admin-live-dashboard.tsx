@@ -40,9 +40,10 @@ import { entryStatus, judgeProgress } from '@/lib/admin/status'
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
 import { shouldKeepQueued } from '@/lib/save-retry'
 import { scoresAboveNewMaximum, type ScoreAboveNewMaximum } from '@/lib/admin/lowered-max'
+import { editorSaveNotice } from '@/lib/admin/save-notice'
 import { parseScoreUpdate } from '@/lib/admin/score-update'
 import { LoweredMaximumList } from '@/components/admin/lowered-max-list'
-import type { AdminEventEditorInput, EventCompiledResults, EventScorer } from '@/lib/types'
+import type { AdminEventEditorInput, DroppedMember, EventCompiledResults, EventScorer } from '@/lib/types'
 import { exportAsExcel, exportSectionAnalyticsAsExcel } from './export-excel'
 
 
@@ -66,6 +67,8 @@ interface AdminEventResponse {
 	compiled: EventCompiledResults
 	error?: string
 	judgeLinksLocked?: boolean
+	/** D43: an editor save's members taken off a team with their scores. */
+	droppedMembers?: DroppedMember[]
 }
 
 type PendingQueueFilter = 'all' | QueuedAdminSaveKind
@@ -509,7 +512,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 							setEditorBaseVersion(responseBody.event.definitionVersion)
 							setShowEventEditor(false)
 							setEventEditorError(null)
-							setEventEditorNotice("Queued published event changes uploaded. Judges' scores were kept.")
+							setEventEditorNotice(editorSaveNotice('Queued published event changes uploaded.', responseBody.droppedMembers))
 						}
 					} catch (syncError) {
 						// Phase 3 Task 13: a refusal that can pass later stays queued and stops the loop (the
@@ -937,7 +940,7 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 			setEventEditorDraft(saved)
 			setEditorBaseline(saved)
 			setEditorBaseVersion(responseBody.event.definitionVersion)
-			setEventEditorNotice("Published event updated. Judges' scores were kept.")
+			setEventEditorNotice(editorSaveNotice('Published event updated.', responseBody.droppedMembers))
 			setAdminQueueNotice(null)
 			setShowEventEditor(false)
 		} catch (error) {
