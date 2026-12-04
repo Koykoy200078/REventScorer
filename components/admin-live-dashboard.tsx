@@ -23,7 +23,7 @@ import { entryMaxScore } from '@/lib/judge/members'
 import { breakdownRows } from '@/lib/admin/breakdown'
 import { createEditorId } from '@/lib/admin/editor-id'
 import { participantRankingsByProgram, rankingsBySection, subCriteriaRankingsByProgram, teamsByProgram } from '@/lib/admin/analytics'
-import { buildAdminEventEditorSnapshot, criterionTotalScoreForEditor, prepareEventEditorPayloadForSubmit, synchronizeEventEditorDraft, uniqueTrimmedNames } from '@/lib/admin/editor-snapshot'
+import { buildAdminEventEditorSnapshot, criterionTotalScoreForEditor, prepareEventEditorPayloadForSubmit, synchronizeEventEditorDraft } from '@/lib/admin/editor-snapshot'
 import { formatDate, formatScore } from '@/lib/admin/format'
 import { adminFormulaSentence, scoringKind } from '@/lib/admin/formula'
 import { adminKpis, programCohorts } from '@/lib/admin/kpis'
@@ -43,6 +43,7 @@ import { scoresAboveNewMaximum, type ScoreAboveNewMaximum } from '@/lib/admin/lo
 import { editorSaveNotice } from '@/lib/admin/save-notice'
 import { parseScoreUpdate } from '@/lib/admin/score-update'
 import { LoweredMaximumList } from '@/components/admin/lowered-max-list'
+import { ParticipantsBox } from '@/components/admin/participants-box'
 import type { AdminEventEditorInput, DroppedMember, EventCompiledResults, EventScorer } from '@/lib/types'
 import { exportAsExcel, exportSectionAnalyticsAsExcel } from './export-excel'
 
@@ -1746,17 +1747,15 @@ export function AdminLiveDashboard({ initialEvent, initialCompiled, baseUrl, ini
 
 													{contestant.entryType !== 'individual' ? (
 														<label className='block font-label-sm text-label-sm text-slate-500'>
-															Participants (comma or new line separated)
-															<textarea
-																value={Array.isArray(contestant.participants) ? contestant.participants.join('\n') : ''}
-																onChange={(event) => {
-																	const value = event.target.value
+															Participants (one per line)
+															<ParticipantsBox
+																names={Array.isArray(contestant.participants) ? contestant.participants : []}
+																onNamesChange={(names) => {
 																	updateEventEditorDraft((previous) => ({
 																		...previous,
-																		contestants: previous.contestants.map((item, itemIndex) => (itemIndex === contestantIndex ? { ...item, participants: uniqueTrimmedNames(value) } : item)),
+																		contestants: previous.contestants.map((item, itemIndex) => (itemIndex === contestantIndex ? { ...item, participants: names } : item)),
 																	}))
 																}}
-																rows={2}
 																className='mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-body-sm text-body-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500'
 															/>
 														</label>

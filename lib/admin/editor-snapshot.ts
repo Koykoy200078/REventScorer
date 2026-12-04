@@ -7,19 +7,21 @@ import { isMemberRowName, memberIndexFromLabel, memberLabelWord, shouldExpandInd
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
 import type { AdminEventEditorInput, EventCriterion, EventScorer } from '@/lib/types'
 
-export function uniqueTrimmedNames(value: string): string[] {
-	const unique = new Set<string>()
-
-	for (const entry of value.split(/[\n,]/)) {
-		const trimmed = entry.trim()
-		if (trimmed.length === 0) {
-			continue
-		}
-
-		unique.add(trimmed)
+/**
+ * B37/D50 (owner 2026-12-04 "One name per line"): the team members typed in the editor's Participants box. One name per
+ * line, so a comma stays inside a name ("Surname, Given", as the create form stores names); spacing is compacted, blank
+ * lines are skipped and a later repeat of a name (letter case ignored, as the server does) is left out.
+ */
+export function participantNamesFromText(text: string): string[] {
+	const names: string[] = []
+	const seen = new Set<string>()
+	for (const line of text.split('\n')) {
+		const name = line.trim().replace(/\s+/g, ' ')
+		if (name.length === 0 || seen.has(name.toLowerCase())) continue
+		seen.add(name.toLowerCase())
+		names.push(name)
 	}
-
-	return Array.from(unique)
+	return names
 }
 
 export interface SharedSubCriterionDraft {
