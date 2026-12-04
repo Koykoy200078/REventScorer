@@ -2905,15 +2905,29 @@ async function updateEventDefinitionOnce(connection: PoolConnection, eventId: st
 	await deleteEventRows(connection, eventId)
 	await insertEventGraph(connection, normalizedEvent)
 
-	// Restore previous submissions mapped to new UUIDs
+	// Restore previous submissions mapped to new UUIDs.
+	// D73: a sub-criterion that kept its id keeps its scores, under whatever criterion it now sits (ids are unique in an
+	// event; the rating sheet sends a criterion without its id, so a renamed one matched no stored criterion). The others
+	// are matched by name under the criterion they were under, as before, but never to a new sub-criterion another one
+	// already took: that one would get both scores, and the last read would win.
 	const subCriterionMap = new Map<string, string>()
+	const newSubIds = new Set(normalizedEvent.criteria.flatMap((criterion) => criterion.subCriteria.map((sub) => sub.id)))
+	const taken = new Set<string>()
+	for (const oldSub of existingEvent.criteria.flatMap((criterion) => criterion.subCriteria)) {
+		if (newSubIds.has(oldSub.id)) {
+			subCriterionMap.set(oldSub.id, oldSub.id)
+			taken.add(oldSub.id)
+		}
+	}
 	for (const oldCriterion of existingEvent.criteria) {
 		const newCriterion = normalizedEvent.criteria.find((c) => c.id === oldCriterion.id) ?? normalizedEvent.criteria.find((c) => c.name === oldCriterion.name)
 		if (!newCriterion) continue
 		for (const oldSub of oldCriterion.subCriteria) {
-			const newSub = newCriterion.subCriteria.find((s) => s.id === oldSub.id) ?? newCriterion.subCriteria.find((s) => s.name === oldSub.name) ?? memberRenameTarget(oldCriterion, newCriterion, oldSub)
-			if (newSub) {
+			if (subCriterionMap.has(oldSub.id)) continue
+			const newSub = newCriterion.subCriteria.find((s) => !taken.has(s.id) && s.name === oldSub.name) ?? memberRenameTarget(oldCriterion, newCriterion, oldSub)
+			if (newSub && !taken.has(newSub.id)) {
 				subCriterionMap.set(oldSub.id, newSub.id)
+				taken.add(newSub.id)
 			}
 		}
 	}
