@@ -3,7 +3,7 @@
 import { useState, useEffect, useId, useRef, Suspense } from 'react'
 import { useSearchParams } from 'next/navigation'
 
-import { buildDirectRatingCriteriaFromConfig, DIRECT_RATING_TRACK_STRAND_OPTION_GROUPS, normalizeDirectRatingConfig, withLoadedSubCriterionIds } from '@/lib/direct-rating-config'
+import { buildDirectRatingCriteriaFromConfig, DIRECT_RATING_TRACK_STRAND_OPTION_GROUPS, normalizeDirectRatingConfig, RATING_SHEET_PARTS_UNMATCHED, withLoadedSubCriterionIds } from '@/lib/direct-rating-config'
 import { DEFAULT_RUBRIC_LEGEND } from '@/lib/rubric-legend'
 import { scoresDroppedByEditorSave } from '@/lib/admin/judges'
 import { nameProblems, nameRefusal } from '@/lib/admin/name-check'
@@ -661,6 +661,17 @@ export function RatingSheet() {
 			}
 		}
 
+		// D17: an Update keeps the ids of the loaded parts, so judge pages opened before it keep saving to them. D46/D49: when
+		// the loaded parts can't each be given one of today's seven, the Update would drop their scores, so nothing is sent.
+		const builtCriteria = buildDirectRatingCriteriaFromConfig(normalizeDirectRatingConfig(directRatingConfig))
+		const criteria = editEventId && loadedEvent ? withLoadedSubCriterionIds(builtCriteria, loadedEvent.event.criteria) : builtCriteria
+		if (!criteria) {
+			setIsSaving(false)
+			setError(RATING_SHEET_PARTS_UNMATCHED)
+			setTimeout(() => errorRef.current?.scrollIntoView({ behavior: 'smooth' }), 100)
+			return
+		}
+
 		const payload = {
 			title: title.trim() || 'Direct Rating Sheet',
 			description: description.trim(),
@@ -671,8 +682,7 @@ export function RatingSheet() {
 			directRatingConfig: normalizeDirectRatingConfig(directRatingConfig),
 			contestants: contestants,
 			judges: normalizedJudges,
-			// D17: an Update keeps the ids of the loaded parts, so judge pages opened before it keep saving to them.
-			criteria: editEventId && loadedEvent ? withLoadedSubCriterionIds(buildDirectRatingCriteriaFromConfig(normalizeDirectRatingConfig(directRatingConfig)), loadedEvent.event.criteria) : buildDirectRatingCriteriaFromConfig(normalizeDirectRatingConfig(directRatingConfig)),
+			criteria,
 			// B130 (Phase 6 batch 4): a blank row sends no applicant, so it gets no slot; the slots count the applicants sent,
 			// while the typed ranges still count the rows as shown.
 			presentationSlots: updateSlots ?? entries.map((entry, index) => ({ entry, rowNumber: index + 1 })).filter(({ entry }) => entry.name.trim().length > 0).map(({ rowNumber }, slotIndex) => {

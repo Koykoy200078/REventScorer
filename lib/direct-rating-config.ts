@@ -659,19 +659,36 @@ export function buildDirectRatingCriteriaFromConfig(configValue: DirectRatingCon
 	]
 }
 
+/** D46/D49: the sheet's refusal when it can't give each stored part one of today's seven fields. */
+export const RATING_SHEET_PARTS_UNMATCHED =
+	"This event's Direct Rating parts can't each be matched to one of today's seven parts, so Update Rating Sheet would drop their scores. Nothing was saved. Change this event in Edit After Publish instead."
+
 /**
- * D17 (Stage 4): Update Rating Sheet builds today's parts; each keeps the id of the loaded event's part of the same
- * field, so a stored name that differs from today's label does not get a new id and a judge page opened earlier keeps
- * saving to it. Only ids the loaded event has, each for one field only, are used: a legacy 3-field sheet's single
- * Interview part stands for all five interview fields, so those stay new.
+ * D17: Update Rating Sheet builds today's seven parts; each keeps the id of the loaded event's part of the same field,
+ * so a judge page opened before the Update keeps saving to it. D46/D49 (owner 2026-12-04 "Refuse with a message"): each
+ * stored part takes the field its name gives (directScoreFieldKeyFromName) when no other stored part gives the same
+ * one; a single part left takes the single field left (a part renamed in Edit After Publish). Any other part left (a
+ * legacy 3-field sheet's one Interview part, two renamed parts) gives null: the Update would drop its scores, so the
+ * sheet refuses. No stored parts: today's parts as built.
  */
-export function withLoadedSubCriterionIds(built: CriterionInput[], loaded: EventCriterion[]): CriterionInput[] {
-	const storedIds = new Set(loaded.flatMap((criterion) => criterion.subCriteria.map((subCriterion) => subCriterion.id)))
-	const fields = detectDirectRatingScoreFields(loaded).filter((field) => storedIds.has(field.subCriterionId))
-	const uses = new Map<string, number>()
-	for (const field of fields) uses.set(field.subCriterionId, (uses.get(field.subCriterionId) ?? 0) + 1)
-	const idByKey = new Map(fields.filter((field) => uses.get(field.subCriterionId) === 1).map((field) => [field.key, field.subCriterionId]))
-	if (idByKey.size === 0) return built
+export function withLoadedSubCriterionIds(built: CriterionInput[], loaded: EventCriterion[]): CriterionInput[] | null {
+	const stored = loaded.flatMap((criterion) => criterion.subCriteria)
+	if (stored.length === 0) return built
+	const keys = stored.map((subCriterion) => directScoreFieldKeyFromName(subCriterion.name))
+	const uses = new Map<DirectScoreFieldKey, number>()
+	for (const key of keys) if (key) uses.set(key, (uses.get(key) ?? 0) + 1)
+	const idByKey = new Map<DirectScoreFieldKey, string>()
+	const left: string[] = []
+	stored.forEach((subCriterion, index) => {
+		const key = keys[index]
+		if (key && uses.get(key) === 1) idByKey.set(key, subCriterion.id)
+		else left.push(subCriterion.id)
+	})
+	if (left.length > 0) {
+		const free = DIRECT_SCORE_FIELD_ORDER.filter((key) => !idByKey.has(key))
+		if (left.length !== 1 || free.length !== 1) return null
+		idByKey.set(free[0], left[0])
+	}
 	return built.map((criterion) => ({
 		...criterion,
 		subCriteria: criterion.subCriteria.map((subCriterion) => {
