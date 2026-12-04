@@ -109,3 +109,44 @@ export function sameRowForMember<T extends { name: string }>(rows: T[], rowName:
 		return memberIndexFromLabel(split.memberLabel) === memberIndex && memberLabelWord(split.memberLabel).toLowerCase() === word && split.displayName.toLowerCase() === wording
 	})
 }
+
+/**
+ * D43 (owner 2026-12-04 "Move it to the person"): the cells a judge page sent for one entry, moved to the members as the
+ * team is now. `shownNames` is the team the page showed (it never re-reads the event): each member row's cell goes to
+ * that person's row of the same wording in its criterion, and a person no longer on the team loses it. `moved` says the
+ * team changed since the page opened. A page that sent no names (older code) is taken as current.
+ */
+export function moveCellsToCurrentMembers(
+	criteria: Array<{ subCriteria: Array<{ id: string; name: string }> }>,
+	cells: Record<string, unknown>,
+	shownNames: string[],
+	currentNames: string[],
+): { cells: Record<string, unknown>; moved: boolean } {
+	const changed = shownNames.length > 0 && currentNames.length > 0 && (shownNames.length !== currentNames.length || shownNames.some((name, index) => nameKey(name) !== nameKey(currentNames[index])))
+	if (!changed) return { cells, moved: false }
+
+	const moves = memberIndexMap(shownNames, currentNames)
+	const rowsById = new Map(criteria.flatMap((criterion) => criterion.subCriteria.map((row) => [row.id, { row, criterion }] as const)))
+	const kept: Record<string, unknown> = {}
+	const movedCells: Array<[string, unknown]> = []
+	for (const [id, value] of Object.entries(cells)) {
+		const found = rowsById.get(id)
+		const name = found ? compact(found.row.name) : ''
+		const memberIndex = found && isMemberRowName(name) ? memberIndexFromLabel(splitMemberRowName(name).memberLabel) : null
+		if (!found || memberIndex === null || !moves.has(memberIndex)) {
+			kept[id] = value
+			continue
+		}
+		const newIndex = moves.get(memberIndex) ?? null
+		if (newIndex === null) continue
+		if (newIndex === memberIndex) {
+			kept[id] = value
+			continue
+		}
+		const target = sameRowForMember(found.criterion.subCriteria, name, newIndex)
+		if (target) movedCells.push([target.id, value])
+	}
+	// A member who moved takes their row over a cell sent for whoever sat there before.
+	for (const [id, value] of movedCells) kept[id] = value
+	return { cells: kept, moved: true }
+}

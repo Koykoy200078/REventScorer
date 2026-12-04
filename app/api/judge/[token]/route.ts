@@ -125,7 +125,7 @@ export async function POST(request: Request, context: { params: Promise<{ token:
 		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
 			throw new JudgeSaveError('The save could not be read.', 400)
 		}
-		const body = parsed as { scores?: unknown; contestantId?: unknown; contestantDetails?: unknown }
+		const body = parsed as { scores?: unknown; contestantId?: unknown; contestantDetails?: unknown; participants?: unknown }
 
 		if (typeof body.contestantId !== 'string' || body.contestantId.trim().length === 0) {
 			throw new JudgeSaveError('Contestant ID is required.', 400)
@@ -138,7 +138,10 @@ export async function POST(request: Request, context: { params: Promise<{ token:
 		// B45: no details for this contestant keeps the stored ones; an object, even empty, replaces them.
 		const contestantDetails = incomingDetails[body.contestantId] ? incomingDetails[body.contestantId] : undefined
 
-		const submission = await submitJudgeScoresByToken(token, { contestantId: body.contestantId, scores: incomingScores[body.contestantId], contestantDetails })
+		// D43: the member names the page showed (it may have opened before the team changed); anything else is ignored.
+		const participants = Array.isArray(body.participants) && body.participants.every((name) => typeof name === 'string') ? (body.participants as string[]) : undefined
+
+		const submission = await submitJudgeScoresByToken(token, { contestantId: body.contestantId, scores: incomingScores[body.contestantId], contestantDetails, participants })
 
 		const realtimePayload: AdminScoreRealtimeUpdate = {
 			eventId: submission.event.id,
@@ -165,6 +168,7 @@ export async function POST(request: Request, context: { params: Promise<{ token:
 				scores: stored?.scores[body.contestantId] ?? {},
 				contestantDetails: stored?.contestantDetails?.[body.contestantId] ?? null,
 			},
+			...(submission.membersChanged ? { membersChanged: true } : {}),
 		})
 	} catch (error) {
 		// D6 (Stage 3): a refusal of the save keeps its status; anything else (a database error, say) is a 503, so the

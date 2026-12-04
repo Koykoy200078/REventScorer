@@ -40,6 +40,8 @@ function asSent(value: number): number {
 /** The stored entry from a save's answer (`saved`), or null when it has none for this entry or none it can use. */
 export function storedSaveFromAnswer(answer: unknown, contestantId: string): StoredSave | null {
 	if (!answer || typeof answer !== 'object') return null
+	// D43: a save the server moved to other members: shown here, its row would put them under the names this page shows.
+	if ((answer as { membersChanged?: unknown }).membersChanged === true) return null
 	const saved = (answer as { saved?: unknown }).saved
 	if (!saved || typeof saved !== 'object') return null
 	const { contestantId: savedId, scores, contestantDetails } = saved as { contestantId?: unknown; scores?: unknown; contestantDetails?: unknown }

@@ -33,6 +33,7 @@ import { migrateLegacyDirectRating } from '@/lib/judge/legacy-direct'
 import { buildInputContestantDetails, buildInputMatrix, detectInitiallyScoredContestants, hasPositiveDraftScore } from '@/lib/judge/matrix'
 import type { InputContestantDetailsMap, InputScoreMatrix } from '@/lib/judge/matrix'
 import { buildContestantChanges, buildContestantRow, buildSaveRequest } from '@/lib/judge/payload'
+import { normalizedParticipants } from '@/lib/judge/members'
 import { remarkHint } from '@/lib/judge/remark'
 import { batchFillRow, batchScope, countEntered, resetConfirmText, resetRow } from '@/lib/judge/presets'
 import type { BatchPercent } from '@/lib/judge/presets'
@@ -828,7 +829,7 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 		const alwaysSend = new Set([...Object.keys(queuedBefore?.payload.scores[activeContestant.id] ?? {}), ...editMarks.cells(activeContestant.id)])
 		const changes = buildContestantChanges(activeContestant, criteria, rawCriteria, scores, baseline?.inputs, alwaysSend)
 		const detailsAlwaysSent = queuedBefore?.payload.contestantDetails?.[activeContestant.id] !== undefined || editMarks.detailsChanged(activeContestant.id)
-		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, { [activeContestant.id]: changes }, contestantDetails, baseline?.details, detailsAlwaysSent)
+		const requestPayload: SubmitScoresRequestBody = buildSaveRequest(activeContestant.id, { [activeContestant.id]: changes }, contestantDetails, baseline?.details, detailsAlwaysSent, normalizedParticipants(activeContestant))
 		const currentName = activeContestant.name
 		const nextIndex = advanceTarget(activeContestantIndex, contestants.length, adminEditMode)
 
@@ -846,7 +847,12 @@ export function JudgeScoringForm({ token, eventTitle, eventDescription, eventSco
 
 			markContestantsAsSaved([activeContestant.id])
 
-			if (adminEditMode) {
+			// D43: the team changed since this page opened; the server put each score on its person's row, which this page
+			// (it never re-reads the event) would show under the old names.
+			if (responseBody.membersChanged) {
+				if (!adminEditMode && nextIndex !== null) setActiveContestantIndex(nextIndex)
+				setSuccessMessage(`Saved scores for ${currentName}. This team's members changed since this page was opened: reload the page to see each score under the right name.`)
+			} else if (adminEditMode) {
 				setSuccessMessage(`Saved scores for ${currentName}. Continue editing this participant or switch entries.`)
 			} else if (nextIndex !== null) {
 				setActiveContestantIndex(nextIndex)

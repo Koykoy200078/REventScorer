@@ -8,7 +8,7 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise.js'
 import { assignedJudgeIdsForContestant } from '@/lib/admin/judges'
 import { deriveDirectRatingConfigFromCriteria, detectDirectRatingScoreFields, normalizeDirectRatingConfig } from '@/lib/direct-rating-config'
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
-import { isMemberRowName, memberIndexFromLabel, memberIndexMap, sameRowForMember, shouldExpandIndividualPresentation, splitMemberRowName as splitMemberCriterionName } from '@/lib/member-rows'
+import { isMemberRowName, memberIndexFromLabel, memberIndexMap, moveCellsToCurrentMembers, sameRowForMember, shouldExpandIndividualPresentation, splitMemberRowName as splitMemberCriterionName } from '@/lib/member-rows'
 import { assertTestModeDatabase } from '@/lib/test-mode-guard'
 import { SaveBusyError, withTxRetry } from '@/lib/db-tx-retry'
 import { eventDefinitionVersion } from '@/lib/event-version'
@@ -3194,9 +3194,9 @@ function asInputError<T>(run: () => T): T {
  */
 export async function submitJudgeScoresByToken(
 	token: string,
-	input: { contestantId: string; scores?: unknown; contestantDetails?: unknown },
+	input: { contestantId: string; scores?: unknown; contestantDetails?: unknown; participants?: string[] },
 	{ budgetMs = JUDGE_SAVE_BUDGET_MS }: { budgetMs?: number } = {},
-): Promise<{ event: EventScorer; judge: EventJudge; submittedAt: string }> {
+): Promise<{ event: EventScorer; judge: EventJudge; submittedAt: string; membersChanged: boolean }> {
 	const normalizedToken = compactWhitespace(token)
 	if (!normalizedToken) {
 		throw new JudgeSaveError('Judge link not found.', 404)
@@ -3260,10 +3260,13 @@ export async function submitJudgeScoresByToken(
 
 			const previousSubmission = event.submissions.find((submission) => submission.judgeId === judge.id)
 			// D39: cell by cell, so a cell the page did not send (a sub-criterion added after it loaded) keeps its stored value.
-			const incomingRow = input.scores && typeof input.scores === 'object' ? (input.scores as Record<string, unknown>) : {}
-			if (hasScoreForUnknownPart(event, incomingRow)) {
+			const sentRow = input.scores && typeof input.scores === 'object' ? (input.scores as Record<string, unknown>) : {}
+			if (hasScoreForUnknownPart(event, sentRow)) {
 				throw new JudgeSaveError(RATING_SHEET_CHANGED, 400)
 			}
+			// D43 (owner 2026-12-04 "Move it to the person"): a page opened before the team changed sent the names it showed;
+			// its cells go to those people's rows now, and a person no longer on the team loses theirs.
+			const { cells: incomingRow, moved: membersChanged } = moveCellsToCurrentMembers(event.criteria, sentRow, input.participants ?? [], contestant.participants ?? [])
 			const row = asInputError(() => normalizeContestantScores(event, contestant, { ...(previousSubmission?.scores[contestantId] ?? {}), ...incomingRow }))
 			const details = input.contestantDetails === undefined ? undefined : (asInputError(() => normalizeContestantDetails(event, { [contestantId]: input.contestantDetails }))[contestantId] ?? {})
 			const savedContestantIds = buildSavedContestantIds(event, previousSubmission, contestantId)
@@ -3306,7 +3309,7 @@ export async function submitJudgeScoresByToken(
 				contestantDetails: Object.keys(contestantDetails).length > 0 ? contestantDetails : undefined,
 			}
 			event.submissions = [...event.submissions.filter((candidate) => candidate.judgeId !== judge.id), submission]
-			return { event, judge, submittedAt }
+			return { event, judge, submittedAt, membersChanged }
 		} catch (error) {
 			await connection.rollback().catch(() => {})
 			throw error

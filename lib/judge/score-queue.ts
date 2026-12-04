@@ -4,6 +4,8 @@ export interface SubmitScoresRequestBody {
 	scores: ScoreMatrix
 	contestantId: string
 	contestantDetails?: JudgeContestantDetailsMap
+	/** D43: the entry's member names as the page showed them, so the server can move a cell to its person. */
+	participants?: string[]
 }
 
 export interface SubmitScoresResponseBody {
@@ -11,6 +13,8 @@ export interface SubmitScoresResponseBody {
 	submittedAt?: string
 	/** D78: the saved entry as the server now keeps it (read through lib/judge/stored-save.ts storedSaveFromAnswer). */
 	saved?: unknown
+	/** D43: the team changed since the page opened; the server moved the cells to the members as they are now. */
+	membersChanged?: boolean
 }
 
 export interface QueuedScoreUpload {
@@ -116,6 +120,8 @@ export function readQueuedScoreUploads(): QueuedScoreUpload[] {
 			}
 			const ownRow = isRecord(payloadScores[payloadContestantId]) ? (payloadScores[payloadContestantId] as ScoreMatrix[string]) : {}
 			const ownDetails = detailsRecord !== undefined && isRecord(detailsRecord[payloadContestantId]) ? (detailsRecord[payloadContestantId] as JudgeContestantDetailsMap[string]) : undefined
+			// D43: the names its page showed go with it, also after a reload.
+			const ownParticipants = Array.isArray(payload.participants) && payload.participants.length > 0 && payload.participants.every((name) => typeof name === 'string') ? (payload.participants as string[]) : undefined
 
 			normalized.push({
 				id: typeof entry.id === 'string' && entry.id.trim().length > 0 ? entry.id : queuedScoreUploadId(token, contestantId),
@@ -126,6 +132,7 @@ export function readQueuedScoreUploads(): QueuedScoreUpload[] {
 					contestantId: payloadContestantId,
 					scores: { [payloadContestantId]: ownRow },
 					...(ownDetails !== undefined ? { contestantDetails: { [payloadContestantId]: ownDetails } } : {}),
+					...(ownParticipants ? { participants: ownParticipants } : {}),
 				},
 				queuedAt,
 			})

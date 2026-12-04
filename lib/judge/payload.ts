@@ -111,8 +111,11 @@ export function buildScorePayload(contestants: EventContestant[], criteria: Even
  * `detailsQueued` (D37): a save of the entry still queued on this device sent details; that save may land first, so
  * this one sends its details too, whatever they are (an empty object clears them). The page also sets it when the judge
  * changed the details on it since the entry's last confirmed save (D48 final review).
+ *
+ * `participants` (D43): the entry's member names as the page shows them; the server moves each cell to its person
+ * when the team changed after the page opened.
  */
-export function buildSaveRequest(contestantId: string, scores: ScoreMatrix, contestantDetails: InputContestantDetailsMap, baselineDetails?: InputContestantDetailsMap[string], detailsQueued = false): SubmitScoresRequestBody {
+export function buildSaveRequest(contestantId: string, scores: ScoreMatrix, contestantDetails: InputContestantDetailsMap, baselineDetails?: InputContestantDetailsMap[string], detailsQueued = false, participants?: string[]): SubmitScoresRequestBody {
 	const details = contestantDetails[contestantId]
 	const sent = details ? contestantDetailsPayload(details) : undefined
 	const before = baselineDetails ? contestantDetailsPayload(baselineDetails) : undefined
@@ -123,5 +126,6 @@ export function buildSaveRequest(contestantId: string, scores: ScoreMatrix, cont
 		scores: { [contestantId]: scores[contestantId] ?? {} },
 		contestantId,
 		...(sendDetails ? { contestantDetails: { [contestantId]: sent } } : {}),
+		...(participants && participants.length > 0 ? { participants } : {}),
 	}
 }
