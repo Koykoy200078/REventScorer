@@ -8,7 +8,7 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise.js'
 import { assignedJudgeIdsForContestant } from '@/lib/admin/judges'
 import { deriveDirectRatingConfigFromCriteria, detectDirectRatingScoreFields, normalizeDirectRatingConfig } from '@/lib/direct-rating-config'
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
-import { memberIndexFromLabel, shouldExpandIndividualPresentation, splitMemberRowName as splitMemberCriterionName } from '@/lib/member-rows'
+import { isMemberRowName, memberIndexFromLabel, memberIndexMap, sameRowForMember, shouldExpandIndividualPresentation, splitMemberRowName as splitMemberCriterionName } from '@/lib/member-rows'
 import { assertTestModeDatabase } from '@/lib/test-mode-guard'
 import { SaveBusyError, withTxRetry } from '@/lib/db-tx-retry'
 import { eventDefinitionVersion } from '@/lib/event-version'
@@ -19,6 +19,7 @@ import type {
 	ContestantEntryType,
 	CreateEventInput,
 	DirectRatingConfig,
+	DroppedMember,
 	EventContestant,
 	EventCriterion,
 	EventJudge,
@@ -2932,13 +2933,14 @@ export class EventConflictError extends Error {
 /**
  * Saves the event editor's (or Update Rating Sheet's) whole event. `baseVersion` is the definition version the page
  * made it from (D28): checked under the event lock, a different one is an EventConflictError. Without it (an older
- * page) the save goes through as before.
+ * page) the save goes through as before. `droppedMembers`: the members the save took off a team whose scores it
+ * dropped (D43), in entry then member order.
  */
-export async function updateEventDefinition(eventId: string, rawInput: unknown, options: { baseVersion?: string } = {}): Promise<EventScorer> {
+export async function updateEventDefinition(eventId: string, rawInput: unknown, options: { baseVersion?: string } = {}): Promise<{ event: EventScorer; droppedMembers: DroppedMember[] }> {
 	return runEventWrite((connection) => updateEventDefinitionOnce(connection, eventId, rawInput, options.baseVersion))
 }
 
-async function updateEventDefinitionOnce(connection: PoolConnection, eventId: string, rawInput: unknown, baseVersion: string | undefined): Promise<EventScorer> {
+async function updateEventDefinitionOnce(connection: PoolConnection, eventId: string, rawInput: unknown, baseVersion: string | undefined): Promise<{ event: EventScorer; droppedMembers: DroppedMember[] }> {
 	await lockEventForWrite(connection, eventId)
 
 	const existingEvent = await loadEventById(connection, eventId)
@@ -2967,6 +2969,43 @@ async function updateEventDefinitionOnce(connection: PoolConnection, eventId: st
 		}
 	}
 
+	// D43 (owner 2026-12-04 "Scores follow the person"): a member row's scores follow the member by name when the save
+	// changes a team's list. A member still on the team takes them to the row of their new number (same wording); a member
+	// no longer on it loses them, and is named when any judge gave them a score above 0.
+	const oldContestantsById = new Map(existingEvent.contestants.map((c) => [c.id, c]))
+	const newContestantsById = new Map(normalizedEvent.contestants.map((c) => [c.id, c]))
+	const memberMoves = new Map<string, Map<number, number | null>>()
+	for (const [contestantId, newContestant] of newContestantsById) {
+		const oldContestant = oldContestantsById.get(contestantId)
+		if (oldContestant) memberMoves.set(contestantId, memberIndexMap(oldContestant.participants ?? [], newContestant.participants ?? []))
+	}
+	const oldSubById = new Map(existingEvent.criteria.flatMap((criterion) => criterion.subCriteria.map((sub) => [sub.id, { sub, criterion }] as const)))
+	const newCriterionBySubId = new Map(normalizedEvent.criteria.flatMap((criterion) => criterion.subCriteria.map((sub) => [sub.id, criterion] as const)))
+	// Where an old cell of an entry goes: its new sub id (null: dropped), whether it moved to another member, and the old
+	// member number when that member is no longer on the team. A moved cell's row is member 1's of the same wording when
+	// the save deleted the cell's own row (the team got smaller); with no such row the cell goes, as a deleted row's do.
+	const targetOf = (contestantId: string, oldSubId: string): { subId: string | null; moved: boolean; droppedMember?: number } => {
+		const mapped = subCriterionMap.get(oldSubId) ?? null
+		const old = oldSubById.get(oldSubId)
+		const moves = memberMoves.get(contestantId)
+		const memberIndex = old && isMemberRowName(old.sub.name) ? memberIndexFromLabel(splitMemberCriterionName(old.sub.name).memberLabel) : null
+		if (!old || !moves || memberIndex === null || !moves.has(memberIndex)) return { subId: mapped, moved: false }
+		const newIndex = moves.get(memberIndex) as number | null
+		if (newIndex === null) return { subId: null, moved: false, droppedMember: memberIndex }
+		if (newIndex === memberIndex) return { subId: mapped, moved: false }
+		const firstMemberRow = sameRowForMember(old.criterion.subCriteria, old.sub.name, 1)
+		const anchorId = mapped ?? (firstMemberRow ? subCriterionMap.get(firstMemberRow.id) : undefined)
+		const anchorCriterion = anchorId ? newCriterionBySubId.get(anchorId) : undefined
+		const anchor = anchorCriterion?.subCriteria.find((sub) => sub.id === anchorId)
+		const target = anchor && anchorCriterion ? sameRowForMember(anchorCriterion.subCriteria, anchor.name, newIndex) : undefined
+		return { subId: target?.id ?? null, moved: true }
+	}
+	const contestantOrder = new Map(normalizedEvent.contestants.map((c, index) => [c.id, index]))
+	const dropped = new Map<string, { contestantId: string; memberIndex: number }>()
+	const noteDropped = (contestantId: string, memberIndex: number, score: number) => {
+		if (Number(score) > 0) dropped.set(`${contestantId}:${memberIndex}`, { contestantId, memberIndex })
+	}
+
 	const validContestantIds = new Set(normalizedEvent.contestants.map((c) => c.id))
 	const validJudgeIds = new Set(normalizedEvent.judges.map((j) => j.id))
 	// B56 (owner 2026-11-26): a judge this save takes off an entry no longer counts there, as Edit Judge does (the score
@@ -2984,13 +3023,18 @@ async function updateEventDefinitionOnce(connection: PoolConnection, eventId: st
 		const newScores: ScoreMatrix = {}
 		for (const contestantId of Object.keys(oldSubmission.scores)) {
 			if (!validContestantIds.has(contestantId)) continue
-			newScores[contestantId] = {}
-			for (const oldSubId of Object.keys(oldSubmission.scores[contestantId] ?? {})) {
-				const newSubId = subCriterionMap.get(oldSubId)
-				if (newSubId) {
-					newScores[contestantId][newSubId] = oldSubmission.scores[contestantId][oldSubId]
-				}
+			const row: ScoreMatrix[string] = {}
+			const movedCells: Array<[string, number]> = []
+			for (const [oldSubId, score] of Object.entries(oldSubmission.scores[contestantId] ?? {})) {
+				const target = targetOf(contestantId, oldSubId)
+				if (target.droppedMember !== undefined) noteDropped(contestantId, target.droppedMember, score)
+				if (!target.subId) continue
+				if (target.moved) movedCells.push([target.subId, score])
+				else row[target.subId] = score
 			}
+			// A member who moved takes their own row over whatever the row held before.
+			for (const [subId, score] of movedCells) row[subId] = score
+			newScores[contestantId] = row
 		}
 
 		const newSavedContestantIds = Array.isArray(oldSubmission.savedContestantIds)
@@ -3024,7 +3068,13 @@ async function updateEventDefinitionOnce(connection: PoolConnection, eventId: st
 		})
 	}
 
-	return normalizedEvent
+	const droppedMembers = [...dropped.values()]
+		.sort((a, b) => (contestantOrder.get(a.contestantId) ?? 0) - (contestantOrder.get(b.contestantId) ?? 0) || a.memberIndex - b.memberIndex)
+		.map(({ contestantId, memberIndex }) => ({
+			contestantName: newContestantsById.get(contestantId)?.name ?? '',
+			memberName: oldContestantsById.get(contestantId)?.participants?.[memberIndex - 1] ?? '',
+		}))
+	return { event: normalizedEvent, droppedMembers }
 }
 
 export async function getJudgeSessionByToken(token: string): Promise<JudgeSessionData | undefined> {

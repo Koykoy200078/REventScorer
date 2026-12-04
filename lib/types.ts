@@ -148,6 +148,12 @@ export interface CreateEventInput {
 	presentationSlots?: PresentationSlotInput[]
 }
 
+/** D43: a team member an editor save took off the team whose scores (above 0, from any judge) it dropped. */
+export interface DroppedMember {
+	contestantName: string
+	memberName: string
+}
+
 export interface EventContestant {
 	id: string
 	name: string

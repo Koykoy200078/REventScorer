@@ -6,6 +6,7 @@ import { withDefinitionVersion } from '@/lib/event-version'
 import { redactJudgeSecrets } from '@/lib/judge-redaction'
 import { isUnlockedRequest, UPDATE_AUTH_COOKIE_NAME, verifyUpdateAuthCookieValue } from '@/lib/update-auth'
 import { refuseUnlessOwnOrigin } from '@/lib/origin-guard'
+import type { DroppedMember } from '@/lib/types'
 import { backupDatabase, backupDir, eventScorerDbConfig } from '@/lib/db-backup'
 
 export const dynamic = 'force-dynamic'
@@ -52,9 +53,13 @@ export async function PATCH(request: Request, context: { params: Promise<{ event
 		}
 
 		let event
+		// D43: an editor save also answers which members it took off a team, with their scores.
+		let droppedMembers: DroppedMember[] | undefined
 
 		if (body.eventEditor && typeof body.eventEditor === 'object') {
-			event = await updateEventDefinition(eventId, body.eventEditor, typeof body.baseVersion === 'string' ? { baseVersion: body.baseVersion } : {})
+			const saved = await updateEventDefinition(eventId, body.eventEditor, typeof body.baseVersion === 'string' ? { baseVersion: body.baseVersion } : {})
+			event = saved.event
+			droppedMembers = saved.droppedMembers
 		} else if (Array.isArray(body.programAssignments)) {
 			event = await updateContestantProgramTags(eventId, body.programAssignments)
 		} else if (Object.prototype.hasOwnProperty.call(body, 'programTag')) {
@@ -75,7 +80,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ event
 		const fresh = (await getEventById(event.id)) ?? event
 		const compiled = compileEventResults(fresh)
 
-		return Response.json({ ok: true, event: withDefinitionVersion(fresh), compiled })
+		return Response.json({ ok: true, event: withDefinitionVersion(fresh), compiled, ...(droppedMembers ? { droppedMembers } : {}) })
 	} catch (error) {
 		if (error instanceof EventConflictError) {
 			return Response.json({ error: error.message }, { status: 409 })

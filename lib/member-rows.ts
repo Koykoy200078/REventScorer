@@ -74,3 +74,38 @@ export function shouldExpandIndividualPresentation(criterionName: string, rowNam
 export function memberLabelWord(memberLabel: string): string {
 	return memberLabel.replace(/\s*\d+\s*$/, '').trim()
 }
+
+const nameKey = (name: string) => compact(name).toLowerCase()
+
+/**
+ * D43 (owner 2026-12-04 "Scores follow the person"): where each member of a team's old list sits in its new list, by
+ * name (spacing and letter case ignored): old member number (from 1) to new member number, or null when the member is
+ * no longer on the list. Position counts only when nothing was added, removed or moved (same length, every name still
+ * there in its place): a name changed there is the same person renamed. Empty when either list is empty: with no names
+ * to follow, rows stay by position.
+ */
+export function memberIndexMap(oldNames: string[], newNames: string[]): Map<number, number | null> {
+	const moves = new Map<number, number | null>()
+	if (oldNames.length === 0 || newNames.length === 0) return moves
+
+	const newIndexByName = new Map<string, number>()
+	newNames.forEach((name, index) => {
+		if (!newIndexByName.has(nameKey(name))) newIndexByName.set(nameKey(name), index + 1)
+	})
+	const matched = oldNames.map((name) => newIndexByName.get(nameKey(name)) ?? null)
+	const inPlace = oldNames.length === newNames.length && matched.every((newIndex, index) => newIndex === null || newIndex === index + 1)
+	matched.forEach((newIndex, index) => moves.set(index + 1, newIndex ?? (inPlace ? index + 1 : null)))
+	return moves
+}
+
+/** The row of member `memberIndex` with the same label word and wording as `rowName` (letter case ignored). */
+export function sameRowForMember<T extends { name: string }>(rows: T[], rowName: string, memberIndex: number): T | undefined {
+	const { memberLabel, displayName } = splitMemberRowName(compact(rowName))
+	const word = memberLabelWord(memberLabel).toLowerCase()
+	const wording = displayName.toLowerCase()
+	return rows.find((row) => {
+		if (!isMemberRowName(compact(row.name))) return false
+		const split = splitMemberRowName(compact(row.name))
+		return memberIndexFromLabel(split.memberLabel) === memberIndex && memberLabelWord(split.memberLabel).toLowerCase() === word && split.displayName.toLowerCase() === wording
+	})
+}
