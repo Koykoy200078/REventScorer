@@ -138,10 +138,13 @@ export function moveCellsToCurrentMembers(
 		const found = rowsById.get(id)
 		const name = found ? compact(found.row.name) : ''
 		const memberIndex = found && isMemberRowName(name) ? memberIndexFromLabel(splitMemberRowName(name).memberLabel) : null
-		if (!found || memberIndex === null || !moves.has(memberIndex)) {
+		if (!found || memberIndex === null) {
 			kept[id] = value
 			continue
 		}
+		// A row past the team the page showed was not that team's: the page sends it as 0 (D48), and since the change it
+		// may hold the score of a member the editor moved there.
+		if (!moves.has(memberIndex)) continue
 		const newIndex = moves.get(memberIndex) ?? null
 		if (newIndex === null) continue
 		if (newIndex === memberIndex) {
