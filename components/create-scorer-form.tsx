@@ -1,6 +1,6 @@
 'use client'
 
-import { isMemberRowName } from '@/lib/member-rows'
+import { looksNumberedRow } from '@/lib/member-rows'
 import { useMemo, useRef, useState } from 'react'
 
 import UnlockDialog from '@/components/unlock-dialog'
@@ -112,11 +112,6 @@ function toCriterionDraft(criteria: CriterionInput[]): CriterionDraft[] {
 	}))
 }
 
-// D40: the shared member-row rule (lib/member-rows.ts).
-function hasMemberPrefix(value: string): boolean {
-	return isMemberRowName(value.trim())
-}
-
 function contestantMemberCount(contestant: ContestantDraft): number {
 	if (contestant.entryType === 'individual') {
 		return 1
@@ -139,7 +134,8 @@ function expandSubCriteriaForIndividualCriteria(subCriteria: SubCriterionDraft[]
 		return normalizedSubCriteria
 	}
 
-	if (normalizedSubCriteria.some((subCriterion) => hasMemberPrefix(subCriterion.name))) {
+	// D63/B101: rows that already look numbered (with any dash or a colon) are sent as written.
+	if (normalizedSubCriteria.some((subCriterion) => looksNumberedRow(subCriterion.name))) {
 		return normalizedSubCriteria
 	}
 
