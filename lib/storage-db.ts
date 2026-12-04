@@ -8,7 +8,7 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise.js'
 import { assignedJudgeIdsForContestant } from '@/lib/admin/judges'
 import { deriveDirectRatingConfigFromCriteria, detectDirectRatingScoreFields, normalizeDirectRatingConfig } from '@/lib/direct-rating-config'
 import { normalizeRubricLegend } from '@/lib/rubric-legend'
-import { isMemberRowName, memberIndexFromLabel, memberIndexMap, moveCellsToCurrentMembers, sameRowForMember, shouldExpandIndividualPresentation, splitMemberRowName as splitMemberCriterionName } from '@/lib/member-rows'
+import { isMemberRowName, memberIndexFromLabel, memberIndexMap, moveCellsToCurrentMembers, reuseSubCriterionIds, sameRowForMember, shouldExpandIndividualPresentation, splitMemberRowName as splitMemberCriterionName } from '@/lib/member-rows'
 import { assertTestModeDatabase } from '@/lib/test-mode-guard'
 import { SaveBusyError, withTxRetry } from '@/lib/db-tx-retry'
 import { eventDefinitionVersion } from '@/lib/event-version'
@@ -812,57 +812,6 @@ function normalizeJudgesForAdminEditor(rawJudges: AdminEventEditorInput['judges'
 	}
 
 	return judges
-}
-
-// D39: an admin save (Edit After Publish, the rating sheet) may send a sub-criterion without its id, or with an id
-// this event does not know: the editor sends member rows 2..N without ids, the rating sheet sends no ids at all.
-// A row that is still there keeps its existing id, so a judge page opened before the save (judge pages never
-// re-fetch) keeps saving to the right cells: first by exact name, then, for member rows renamed through member 1
-// (D27: "Student 1 - X" keeps its id and becomes "Student 1 - Y"), "<label> - <old wording>". Each existing id is
-// used at most once; ids the payload already gives for this criterion are claimed first.
-function reuseSubCriterionIds(subCriteria: Array<{ id?: string; name: string }>, previous: EventCriterion['subCriteria']): Array<string | undefined> {
-	const previousIds = new Set(previous.map((sub) => sub.id))
-	const chosen = subCriteria.map((sub) => (sub.id && previousIds.has(sub.id) ? sub.id : undefined))
-	const claimed = new Set(chosen.filter((id): id is string => Boolean(id)))
-	const renamedWordings = new Map<string, string>()
-	subCriteria.forEach((sub, index) => {
-		const keptId = chosen[index]
-		const { memberLabel, displayName } = splitMemberCriterionName(sub.name)
-		if (!keptId || memberIndexFromLabel(memberLabel) !== 1) {
-			return
-		}
-		const old = previous.find((candidate) => candidate.id === keptId)
-		const oldWording = old ? splitMemberCriterionName(old.name).displayName : ''
-		if (oldWording && oldWording.toLowerCase() !== displayName.toLowerCase()) {
-			renamedWordings.set(displayName.toLowerCase(), oldWording)
-		}
-	})
-	// Exact name first, then the same name in other letter case (review F4: a case-only rename keeps the ids).
-	const take = (name: string): string | undefined => {
-		const match =
-			previous.find((candidate) => !claimed.has(candidate.id) && candidate.name === name) ??
-			previous.find((candidate) => !claimed.has(candidate.id) && candidate.name.toLowerCase() === name.toLowerCase())
-		if (match) {
-			claimed.add(match.id)
-		}
-		return match?.id
-	}
-	return subCriteria.map((sub, index) => {
-		if (chosen[index]) {
-			return chosen[index]
-		}
-		const byName = take(sub.name)
-		if (byName) {
-			return byName
-		}
-		const { memberLabel, displayName } = splitMemberCriterionName(sub.name)
-		const memberIndex = memberIndexFromLabel(memberLabel)
-		const oldWording = memberIndex !== null ? renamedWordings.get(displayName.toLowerCase()) : undefined
-		const renamed = oldWording ? take(`${memberLabel} - ${oldWording}`) : undefined
-		// Review F1: rows expanded per member from plain rows ("Delivery" -> "Student 1 - Delivery") give member 1 the
-		// plain row's id, so its scores and an open judge page's cells follow it.
-		return renamed ?? (memberIndex === 1 ? take(displayName) : undefined)
-	})
 }
 
 function normalizeCriteriaForAdminEditor(rawCriteria: AdminEventEditorInput['criteria'], contestants: EventContestant[], previousCriteria: EventCriterion[] = []): EventCriterion[] {

@@ -1,3 +1,4 @@
+import { reuseSubCriterionIds } from '@/lib/member-rows'
 import type { AdminEventEditorInput, EventScorer } from '@/lib/types'
 
 export interface ScoreAboveNewMaximum {
@@ -16,18 +17,28 @@ export interface ScoreAboveNewMaximum {
  */
 export function scoresAboveNewMaximum(event: EventScorer, editor: AdminEventEditorInput): ScoreAboveNewMaximum[] {
 	const newParts = new Map<string, { name: string; maxScore: number }>()
-	// Stage 4 review: the editor sends member rows 2..N without ids (D39 keeps their ids by name), so a part sent without
-	// an id is matched by its name.
-	const nameKey = (name: string) => name.trim().replace(/\s+/g, ' ').toLowerCase()
-	const newPartsByName = new Map<string, { name: string; maxScore: number }>()
+	// Stage 4 review, D62: the editor sends member rows 2..N without ids, so each part gets the id the save will give it
+	// (lib/member-rows.ts reuseSubCriterionIds, under the stored criterion matched by id, else by name, as the server
+	// does), or the id it was sent with.
+	const compact = (name: string) => name.trim().replace(/\s+/g, ' ')
+	const storedById = new Map(event.criteria.map((criterion) => [criterion.id, criterion]))
+	const claimedCriteria = new Set(editor.criteria.map((criterion) => (typeof criterion.id === 'string' ? criterion.id : '')).filter((id) => storedById.has(id)))
 	for (const criterion of editor.criteria) {
-		for (const subCriterion of criterion.subCriteria) {
-			const part = { name: subCriterion.name, maxScore: Number(subCriterion.maxScore) }
-			if (typeof subCriterion.id === 'string' && subCriterion.id) newParts.set(subCriterion.id, part)
-			else newPartsByName.set(nameKey(subCriterion.name), part)
+		const name = compact(String(criterion.name ?? ''))
+		let stored = typeof criterion.id === 'string' ? storedById.get(criterion.id) : undefined
+		if (!stored) {
+			stored =
+				event.criteria.find((candidate) => !claimedCriteria.has(candidate.id) && candidate.name === name) ??
+				event.criteria.find((candidate) => !claimedCriteria.has(candidate.id) && candidate.name.toLowerCase() === name.toLowerCase())
+			if (stored) claimedCriteria.add(stored.id)
 		}
+		const sent = criterion.subCriteria.map((subCriterion) => ({ id: typeof subCriterion.id === 'string' && subCriterion.id ? subCriterion.id : undefined, name: compact(String(subCriterion.name ?? '')) }))
+		const ids = reuseSubCriterionIds(sent, stored?.subCriteria ?? [])
+		criterion.subCriteria.forEach((subCriterion, index) => {
+			const id = ids[index] ?? sent[index].id
+			if (id) newParts.set(id, { name: subCriterion.name, maxScore: Number(subCriterion.maxScore) })
+		})
 	}
-	const storedNames = new Map(event.criteria.flatMap((criterion) => criterion.subCriteria.map((subCriterion) => [subCriterion.id, subCriterion.name] as const)))
 	const keptJudges = new Map(editor.judges.filter((judge) => judge.id).map((judge) => [String(judge.id), judge.name]))
 	const keptContestants = new Map(editor.contestants.filter((contestant) => contestant.id).map((contestant) => [String(contestant.id), contestant.name]))
 	const partOrder = event.criteria.flatMap((criterion) => criterion.subCriteria.map((subCriterion) => subCriterion.id))
@@ -42,7 +53,7 @@ export function scoresAboveNewMaximum(event: EventScorer, editor: AdminEventEdit
 			const row = submission.scores[contestant.id]
 			if (contestantName === undefined || !row) continue
 			for (const partId of partOrder) {
-				const part = newParts.get(partId) ?? newPartsByName.get(nameKey(storedNames.get(partId) ?? ''))
+				const part = newParts.get(partId)
 				const score = Number(row[partId])
 				if (!part || !Number.isFinite(part.maxScore) || !Number.isFinite(score) || score <= part.maxScore) continue
 				found.push({ judgeName, contestantName, partName: part.name, score, newMax: part.maxScore })

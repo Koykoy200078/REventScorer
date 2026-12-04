@@ -150,3 +150,61 @@ export function moveCellsToCurrentMembers(
 	for (const [id, value] of movedCells) kept[id] = value
 	return { cells: kept, moved: true }
 }
+
+// D39: an admin save (Edit After Publish, the rating sheet) may send a sub-criterion without its id, or with an id
+// this event does not know: the editor sends member rows 2..N without ids, the rating sheet sends no ids at all.
+// A row that is still there keeps its existing id, so a judge page opened before the save (judge pages never
+// re-fetch) keeps saving to the right cells: by exact name, or, for member rows renamed through member 1 (D27:
+// "Student 1 - X" keeps its id and becomes "Student 1 - Y"), "<label> - <old wording>". Each existing id is used at
+// most once; ids the payload already gives for this criterion are claimed first. Used by the server's save and by the
+// admin's lowered-maximum check (lib/admin/lowered-max.ts), so both give a row the same id.
+// D62 (owner 2026-12-04 "Stay with the row"): a row of member 2 or more follows member 1's row before its exact name,
+// so retyping wordings (swapping two rows, say) only renames the rows and every member's scores stay on them.
+export function reuseSubCriterionIds(subCriteria: Array<{ id?: string; name: string }>, previous: Array<{ id: string; name: string }>): Array<string | undefined> {
+	const previousIds = new Set(previous.map((sub) => sub.id))
+	const chosen = subCriteria.map((sub) => (sub.id && previousIds.has(sub.id) ? sub.id : undefined))
+	const claimed = new Set(chosen.filter((id): id is string => Boolean(id)))
+	const renamedWordings = new Map<string, string>()
+	subCriteria.forEach((sub, index) => {
+		const keptId = chosen[index]
+		const { memberLabel, displayName } = splitMemberRowName(sub.name)
+		if (!keptId || memberIndexFromLabel(memberLabel) !== 1) {
+			return
+		}
+		const old = previous.find((candidate) => candidate.id === keptId)
+		const oldWording = old ? splitMemberRowName(old.name).displayName : ''
+		if (oldWording && oldWording.toLowerCase() !== displayName.toLowerCase()) {
+			renamedWordings.set(displayName.toLowerCase(), oldWording)
+		}
+	})
+	// Exact name first, then the same name in other letter case (review F4: a case-only rename keeps the ids).
+	const take = (name: string): string | undefined => {
+		const match =
+			previous.find((candidate) => !claimed.has(candidate.id) && candidate.name === name) ??
+			previous.find((candidate) => !claimed.has(candidate.id) && candidate.name.toLowerCase() === name.toLowerCase())
+		if (match) {
+			claimed.add(match.id)
+		}
+		return match?.id
+	}
+	return subCriteria.map((sub, index) => {
+		if (chosen[index]) {
+			return chosen[index]
+		}
+		const { memberLabel, displayName } = splitMemberRowName(sub.name)
+		const memberIndex = memberIndexFromLabel(memberLabel)
+		const oldWording = memberIndex !== null ? renamedWordings.get(displayName.toLowerCase()) : undefined
+		const followed = oldWording && memberIndex !== null && memberIndex >= 2 ? take(`${memberLabel} - ${oldWording}`) : undefined
+		if (followed) {
+			return followed
+		}
+		const byName = take(sub.name)
+		if (byName) {
+			return byName
+		}
+		const renamed = oldWording ? take(`${memberLabel} - ${oldWording}`) : undefined
+		// Review F1: rows expanded per member from plain rows ("Delivery" -> "Student 1 - Delivery") give member 1 the
+		// plain row's id, so its scores and an open judge page's cells follow it.
+		return renamed ?? (memberIndex === 1 ? take(displayName) : undefined)
+	})
+}
